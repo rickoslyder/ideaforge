@@ -145,8 +145,9 @@ export async function POST(req: NextRequest) {
         metadata,
       });
 
-      // Build project URL
-      const baseUrl = req.headers.get("origin") || process.env.NEXT_PUBLIC_APP_URL || "";
+      // Build project URL - use the request URL origin (the actual server), not the Origin header (requester)
+      const requestUrl = new URL(req.url);
+      const baseUrl = process.env.NEXT_PUBLIC_APP_URL || `${requestUrl.protocol}//${requestUrl.host}`;
       const projectUrl = `${baseUrl}/projects/${result.localId}/request`;
 
       return NextResponse.json(
