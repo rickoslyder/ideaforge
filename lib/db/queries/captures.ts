@@ -40,6 +40,26 @@ export async function getCaptures(userId: string): Promise<QuickCapture[]> {
 }
 
 /**
+ * Get all converted captures for a user (with project info)
+ */
+export async function getConvertedCaptures(userId: string): Promise<
+  (QuickCapture & { project: { id: string; local_id: string; name: string } | null })[]
+> {
+  const { data, error } = await supabase
+    .from("quick_captures")
+    .select(`
+      *,
+      project:projects!quick_captures_project_id_fkey(id, local_id, name)
+    `)
+    .eq("clerk_user_id", userId)
+    .not("converted_at", "is", null)
+    .order("converted_at", { ascending: false });
+
+  if (error) throw error;
+  return data || [];
+}
+
+/**
  * Get a single capture by ID
  */
 export async function getCapture(

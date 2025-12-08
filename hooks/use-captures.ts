@@ -5,11 +5,22 @@ import { useAuth } from "@clerk/nextjs";
 import { useRouter } from "next/navigation";
 import type { QuickCapture } from "@/lib/db/types";
 
+// Converted capture with project info
+export interface ConvertedCapture extends QuickCapture {
+  project: {
+    id: string;
+    local_id: string;
+    name: string;
+  } | null;
+}
+
 export function useCaptures() {
   const { userId } = useAuth();
   const router = useRouter();
   const [captures, setCaptures] = useState<QuickCapture[]>([]);
+  const [convertedCaptures, setConvertedCaptures] = useState<ConvertedCapture[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [isLoadingConverted, setIsLoadingConverted] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   const fetchCaptures = useCallback(async () => {
@@ -29,9 +40,26 @@ export function useCaptures() {
     }
   }, [userId]);
 
+  const fetchConvertedCaptures = useCallback(async () => {
+    if (!userId) return;
+
+    try {
+      setIsLoadingConverted(true);
+      const response = await fetch("/api/captures?converted=true");
+      if (!response.ok) throw new Error("Failed to fetch converted captures");
+      const data = await response.json();
+      setConvertedCaptures(data.captures);
+    } catch (err) {
+      console.error("Error fetching converted captures:", err);
+    } finally {
+      setIsLoadingConverted(false);
+    }
+  }, [userId]);
+
   useEffect(() => {
     fetchCaptures();
-  }, [fetchCaptures]);
+    fetchConvertedCaptures();
+  }, [fetchCaptures, fetchConvertedCaptures]);
 
   async function deleteCapture(id: string) {
     const response = await fetch(`/api/captures/${id}`, {
@@ -63,6 +91,7 @@ export function useCaptures() {
 
     const data = await response.json();
     await fetchCaptures();
+    await fetchConvertedCaptures();
 
     // Navigate to the new project using localId (not UUID)
     router.push(`/projects/${data.localId}/request`);
@@ -72,10 +101,13 @@ export function useCaptures() {
 
   return {
     captures,
+    convertedCaptures,
     isLoading,
+    isLoadingConverted,
     error,
     deleteCapture,
     convertToProject,
     refetch: fetchCaptures,
+    refetchConverted: fetchConvertedCaptures,
   };
 }

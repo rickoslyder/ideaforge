@@ -11,6 +11,8 @@ import {
   Globe,
   FileText,
   Loader2,
+  CheckCircle2,
+  FolderOpen,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
@@ -31,7 +33,9 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
-import { useCaptures } from "@/hooks/use-captures";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { useCaptures, type ConvertedCapture } from "@/hooks/use-captures";
+import type { QuickCapture } from "@/lib/db/types";
 
 function formatDate(dateString: string): string {
   const date = new Date(dateString);
@@ -55,8 +59,163 @@ function getSourceIcon(sourceType: string) {
   }
 }
 
+function InboxCaptureCard({
+  capture,
+  onConvert,
+  onDelete,
+  isConverting,
+  isDeleting,
+}: {
+  capture: QuickCapture;
+  onConvert: () => void;
+  onDelete: () => void;
+  isConverting: boolean;
+  isDeleting: boolean;
+}) {
+  return (
+    <Card>
+      <CardHeader className="pb-2">
+        <div className="flex items-start justify-between gap-4">
+          <div className="flex-1 min-w-0">
+            <CardTitle className="text-lg truncate">{capture.title}</CardTitle>
+            <CardDescription className="flex items-center gap-2 mt-1">
+              <Clock className="h-3 w-3" />
+              {formatDate(capture.created_at)}
+              <Badge variant="secondary" className="text-xs">
+                {getSourceIcon(capture.source_type)}
+                <span className="ml-1">{capture.source_type}</span>
+              </Badge>
+            </CardDescription>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <Button size="sm" onClick={onConvert} disabled={isConverting}>
+              {isConverting ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <>
+                  <ArrowRight className="h-4 w-4 mr-1" />
+                  Convert to Project
+                </>
+              )}
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              className="text-muted-foreground hover:text-destructive"
+              onClick={onDelete}
+              disabled={isDeleting}
+            >
+              <Trash2 className="h-4 w-4" />
+            </Button>
+          </div>
+        </div>
+      </CardHeader>
+      <CardContent className="pt-0 space-y-2">
+        {capture.idea && (
+          <p className="text-sm text-muted-foreground line-clamp-3">
+            {capture.idea}
+          </p>
+        )}
+        {capture.selected_text && (
+          <div className="text-sm bg-muted/50 p-2 rounded-md border-l-2 border-primary/30">
+            <p className="text-muted-foreground line-clamp-2">
+              &ldquo;{capture.selected_text}&rdquo;
+            </p>
+          </div>
+        )}
+        {capture.source_url && (
+          <a
+            href={capture.source_url}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
+          >
+            <ExternalLink className="h-3 w-3" />
+            {capture.source_title || capture.source_url}
+          </a>
+        )}
+        {capture.tags && capture.tags.length > 0 && (
+          <div className="flex flex-wrap gap-1">
+            {capture.tags.map((tag, i) => (
+              <Badge key={i} variant="outline" className="text-xs">
+                {tag}
+              </Badge>
+            ))}
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
+function ConvertedCaptureCard({ capture }: { capture: ConvertedCapture }) {
+  return (
+    <Card>
+      <CardHeader className="pb-2">
+        <div className="flex items-start justify-between gap-4">
+          <div className="flex-1 min-w-0">
+            <CardTitle className="text-lg truncate">{capture.title}</CardTitle>
+            <CardDescription className="flex items-center gap-2 mt-1">
+              <CheckCircle2 className="h-3 w-3 text-green-500" />
+              Converted {capture.converted_at && formatDate(capture.converted_at)}
+              <Badge variant="secondary" className="text-xs">
+                {getSourceIcon(capture.source_type)}
+                <span className="ml-1">{capture.source_type}</span>
+              </Badge>
+            </CardDescription>
+          </div>
+          {capture.project && (
+            <Link href={`/projects/${capture.project.local_id}/request`}>
+              <Button size="sm" variant="outline">
+                <FolderOpen className="h-4 w-4 mr-1" />
+                Open Project
+              </Button>
+            </Link>
+          )}
+        </div>
+      </CardHeader>
+      <CardContent className="pt-0 space-y-2">
+        {capture.project && (
+          <div className="text-sm">
+            <span className="text-muted-foreground">Project: </span>
+            <Link
+              href={`/projects/${capture.project.local_id}/request`}
+              className="text-primary hover:underline"
+            >
+              {capture.project.name}
+            </Link>
+          </div>
+        )}
+        {capture.idea && (
+          <p className="text-sm text-muted-foreground line-clamp-2">
+            {capture.idea}
+          </p>
+        )}
+        {capture.source_url && (
+          <a
+            href={capture.source_url}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
+          >
+            <ExternalLink className="h-3 w-3" />
+            {capture.source_title || capture.source_url}
+          </a>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
 export default function CapturesPage() {
-  const { captures, isLoading, deleteCapture, convertToProject } = useCaptures();
+  const {
+    captures,
+    convertedCaptures,
+    isLoading,
+    isLoadingConverted,
+    deleteCapture,
+    convertToProject,
+  } = useCaptures();
   const [converting, setConverting] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
@@ -84,16 +243,6 @@ export default function CapturesPage() {
     }
   };
 
-  if (isLoading) {
-    return (
-      <div className="p-8">
-        <div className="flex items-center justify-center py-12">
-          <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
-        </div>
-      </div>
-    );
-  }
-
   return (
     <div className="p-8 space-y-8">
       <div>
@@ -106,106 +255,93 @@ export default function CapturesPage() {
         </p>
       </div>
 
-      {captures.length === 0 ? (
-        <Card>
-          <CardContent className="py-12 text-center">
-            <Inbox className="h-12 w-12 mx-auto text-muted-foreground/50 mb-4" />
-            <h3 className="text-lg font-medium mb-2">No captures yet</h3>
-            <p className="text-sm text-muted-foreground mb-4">
-              Use the Quick Capture API or browser extension to send ideas here.
-            </p>
-            <Link href="/settings/tokens">
-              <Button variant="outline">
-                Set up API Token
-                <ArrowRight className="ml-2 h-4 w-4" />
-              </Button>
-            </Link>
-          </CardContent>
-        </Card>
-      ) : (
-        <div className="grid gap-4">
-          {captures.map((capture) => (
-            <Card key={capture.id}>
-              <CardHeader className="pb-2">
-                <div className="flex items-start justify-between gap-4">
-                  <div className="flex-1 min-w-0">
-                    <CardTitle className="text-lg truncate">
-                      {capture.title}
-                    </CardTitle>
-                    <CardDescription className="flex items-center gap-2 mt-1">
-                      <Clock className="h-3 w-3" />
-                      {formatDate(capture.created_at)}
-                      <Badge variant="secondary" className="text-xs">
-                        {getSourceIcon(capture.source_type)}
-                        <span className="ml-1">{capture.source_type}</span>
-                      </Badge>
-                    </CardDescription>
-                  </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    <Button
-                      size="sm"
-                      onClick={() => handleConvert(capture.id)}
-                      disabled={converting === capture.id}
-                    >
-                      {converting === capture.id ? (
-                        <Loader2 className="h-4 w-4 animate-spin" />
-                      ) : (
-                        <>
-                          <ArrowRight className="h-4 w-4 mr-1" />
-                          Convert to Project
-                        </>
-                      )}
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="text-muted-foreground hover:text-destructive"
-                      onClick={() => setConfirmDelete(capture.id)}
-                      disabled={deleting === capture.id}
-                    >
-                      <Trash2 className="h-4 w-4" />
-                    </Button>
-                  </div>
-                </div>
-              </CardHeader>
-              <CardContent className="pt-0 space-y-2">
-                {capture.idea && (
-                  <p className="text-sm text-muted-foreground line-clamp-3">
-                    {capture.idea}
-                  </p>
-                )}
-                {capture.selected_text && (
-                  <div className="text-sm bg-muted/50 p-2 rounded-md border-l-2 border-primary/30">
-                    <p className="text-muted-foreground line-clamp-2">
-                      &ldquo;{capture.selected_text}&rdquo;
-                    </p>
-                  </div>
-                )}
-                {capture.source_url && (
-                  <a
-                    href={capture.source_url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
-                  >
-                    <ExternalLink className="h-3 w-3" />
-                    {capture.source_title || capture.source_url}
-                  </a>
-                )}
-                {capture.tags && capture.tags.length > 0 && (
-                  <div className="flex flex-wrap gap-1">
-                    {capture.tags.map((tag, i) => (
-                      <Badge key={i} variant="outline" className="text-xs">
-                        {tag}
-                      </Badge>
-                    ))}
-                  </div>
-                )}
+      <Tabs defaultValue="inbox" className="w-full">
+        <TabsList>
+          <TabsTrigger value="inbox" className="gap-2">
+            <Inbox className="h-4 w-4" />
+            Inbox
+            {captures.length > 0 && (
+              <Badge variant="secondary" className="ml-1">
+                {captures.length}
+              </Badge>
+            )}
+          </TabsTrigger>
+          <TabsTrigger value="converted" className="gap-2">
+            <CheckCircle2 className="h-4 w-4" />
+            Converted
+            {convertedCaptures.length > 0 && (
+              <Badge variant="secondary" className="ml-1">
+                {convertedCaptures.length}
+              </Badge>
+            )}
+          </TabsTrigger>
+        </TabsList>
+
+        <TabsContent value="inbox" className="mt-6">
+          {isLoading ? (
+            <div className="flex items-center justify-center py-12">
+              <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
+            </div>
+          ) : captures.length === 0 ? (
+            <Card>
+              <CardContent className="py-12 text-center">
+                <Inbox className="h-12 w-12 mx-auto text-muted-foreground/50 mb-4" />
+                <h3 className="text-lg font-medium mb-2">No captures yet</h3>
+                <p className="text-sm text-muted-foreground mb-4">
+                  Use the Quick Capture API or browser extension to send ideas
+                  here.
+                </p>
+                <Link href="/settings/tokens">
+                  <Button variant="outline">
+                    Set up API Token
+                    <ArrowRight className="ml-2 h-4 w-4" />
+                  </Button>
+                </Link>
               </CardContent>
             </Card>
-          ))}
-        </div>
-      )}
+          ) : (
+            <div className="grid gap-4">
+              {captures.map((capture) => (
+                <InboxCaptureCard
+                  key={capture.id}
+                  capture={capture}
+                  onConvert={() => handleConvert(capture.id)}
+                  onDelete={() => setConfirmDelete(capture.id)}
+                  isConverting={converting === capture.id}
+                  isDeleting={deleting === capture.id}
+                />
+              ))}
+            </div>
+          )}
+        </TabsContent>
+
+        <TabsContent value="converted" className="mt-6">
+          {isLoadingConverted ? (
+            <div className="flex items-center justify-center py-12">
+              <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
+            </div>
+          ) : convertedCaptures.length === 0 ? (
+            <Card>
+              <CardContent className="py-12 text-center">
+                <CheckCircle2 className="h-12 w-12 mx-auto text-muted-foreground/50 mb-4" />
+                <h3 className="text-lg font-medium mb-2">
+                  No converted captures
+                </h3>
+                <p className="text-sm text-muted-foreground">
+                  Captures that you convert to projects will appear here with
+                  links to their projects.
+                </p>
+              </CardContent>
+            </Card>
+          ) : (
+            <div className="grid gap-4">
+              {convertedCaptures.map((capture) => (
+                <ConvertedCaptureCard key={capture.id} capture={capture} />
+              ))}
+            </div>
+          )}
+        </TabsContent>
+      </Tabs>
 
       <AlertDialog
         open={!!confirmDelete}
