@@ -18,23 +18,31 @@ export async function getProjects(userId: string): Promise<Project[]> {
   return data || [];
 }
 
+// Check if a string looks like a UUID
+function isUUID(str: string): boolean {
+  const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  return uuidRegex.test(str);
+}
+
 export async function getProject(
   projectId: string,
   userId: string
 ): Promise<Project | null> {
-  // First try by UUID (remote id)
-  const { data: byId, error: byIdError } = await supabase
-    .from("projects")
-    .select("*")
-    .eq("id", projectId)
-    .eq("clerk_user_id", userId)
-    .is("deleted_at", null)
-    .single();
+  // Only try UUID lookup if it looks like a UUID (to avoid Supabase errors)
+  if (isUUID(projectId)) {
+    const { data: byId, error: byIdError } = await supabase
+      .from("projects")
+      .select("*")
+      .eq("id", projectId)
+      .eq("clerk_user_id", userId)
+      .is("deleted_at", null)
+      .single();
 
-  if (byId) return byId;
-  if (byIdError && byIdError.code !== "PGRST116") throw byIdError;
+    if (byId) return byId;
+    if (byIdError && byIdError.code !== "PGRST116") throw byIdError;
+  }
 
-  // Fallback to local_id lookup
+  // Try local_id lookup
   const { data: byLocalId, error: byLocalIdError } = await supabase
     .from("projects")
     .select("*")
