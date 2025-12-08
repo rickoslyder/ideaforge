@@ -66,7 +66,7 @@ export async function convertCaptureToProject(
   options?: {
     name?: string; // Override project name (default: capture title)
   }
-): Promise<{ capture: QuickCapture; projectId: string }> {
+): Promise<{ capture: QuickCapture; projectId: string; localId: string }> {
   // Get the capture
   const capture = await getCapture(captureId, userId);
   if (!capture) {
@@ -91,7 +91,8 @@ export async function convertCaptureToProject(
     }
   }
 
-  // Create the project
+  // Create the project with a new local_id
+  const localId = nanoid();
   const project = await createProject({
     clerk_user_id: userId,
     name: options?.name || capture.title,
@@ -101,7 +102,7 @@ export async function convertCaptureToProject(
     spec_content: null,
     spec_config: null,
     plan_content: null,
-    local_id: nanoid(),
+    local_id: localId,
     sync_status: "synced",
   });
 
@@ -122,6 +123,7 @@ export async function convertCaptureToProject(
   return {
     capture: updatedCapture,
     projectId: project.id,
+    localId,
   };
 }
 

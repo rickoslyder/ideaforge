@@ -46,6 +46,7 @@ export async function POST(req: NextRequest, context: RouteContext) {
     return NextResponse.json({
       success: true,
       projectId: result.projectId,
+      localId: result.localId,
     });
   } catch (error) {
     console.error("Error converting capture:", error);

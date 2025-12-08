@@ -64,10 +64,10 @@ export function useCaptures() {
     const data = await response.json();
     await fetchCaptures();
 
-    // Navigate to the new project
-    router.push(`/projects/${data.projectId}/request`);
+    // Navigate to the new project using localId (not UUID)
+    router.push(`/projects/${data.localId}/request`);
 
-    return data.projectId;
+    return data.localId;
   }
 
   return {
