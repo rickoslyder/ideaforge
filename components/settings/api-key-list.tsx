@@ -71,6 +71,13 @@ export function ApiKeyList({
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
 
+  // Count keys per provider to decide if we should show "Default" badge
+  // (only relevant when there are multiple keys for the same provider)
+  const keysPerProvider = apiKeys.reduce((acc, key) => {
+    acc[key.provider] = (acc[key.provider] || 0) + 1;
+    return acc;
+  }, {} as Record<string, number>);
+
   async function handleDelete() {
     if (!deleteId) return;
 
@@ -135,7 +142,7 @@ export function ApiKeyList({
                   <CardTitle className="text-base">
                     {key.name || "Unnamed Key"}
                   </CardTitle>
-                  {key.isDefault && (
+                  {key.isDefault && keysPerProvider[key.provider] > 1 && (
                     <span className="flex items-center gap-1 text-xs text-primary">
                       <Star className="h-3 w-3 fill-current" />
                       Default
@@ -149,7 +156,7 @@ export function ApiKeyList({
                     </Button>
                   </DropdownMenuTrigger>
                   <DropdownMenuContent align="end">
-                    {!key.isDefault && (
+                    {!key.isDefault && keysPerProvider[key.provider] > 1 && (
                       <>
                         <DropdownMenuItem onClick={() => onSetDefault(key.id)}>
                           <Check className="mr-2 h-4 w-4" />

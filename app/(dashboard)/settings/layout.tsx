@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { Key, Settings, User, KeyRound } from "lucide-react";
+import { Key, Settings, User, KeyRound, Sparkles } from "lucide-react";
 import { cn } from "@/lib/utils/cn";
 
 const settingsNav = [
@@ -10,6 +10,11 @@ const settingsNav = [
     title: "General",
     href: "/settings",
     icon: Settings,
+  },
+  {
+    title: "Models",
+    href: "/settings/models",
+    icon: Sparkles,
   },
   {
     title: "API Keys",

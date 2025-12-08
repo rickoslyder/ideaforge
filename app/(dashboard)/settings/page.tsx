@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import { useTheme } from "@/hooks/use-theme";
 import {
   Card,
@@ -19,10 +19,48 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 
+function formatBytes(bytes: number): string {
+  if (bytes === 0) return "0 B";
+  const k = 1024;
+  const sizes = ["B", "KB", "MB", "GB"];
+  const i = Math.floor(Math.log(bytes) / Math.log(k));
+  return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + " " + sizes[i];
+}
+
 export default function SettingsPage() {
   const { theme, setTheme } = useTheme();
   const [autoSave, setAutoSave] = useState(true);
   const [streamResponses, setStreamResponses] = useState(true);
+  const [storageSize, setStorageSize] = useState<string>("Calculating...");
+
+  useEffect(() => {
+    async function calculateStorage() {
+      try {
+        // Try to use Storage Manager API for accurate estimate
+        if (navigator.storage && navigator.storage.estimate) {
+          const estimate = await navigator.storage.estimate();
+          if (estimate.usage !== undefined) {
+            setStorageSize(formatBytes(estimate.usage));
+            return;
+          }
+        }
+
+        // Fallback: estimate IndexedDB size by checking our database
+        const { getDb } = await import("@/lib/local-db/client");
+        const db = getDb();
+        const projects = await db.projects.count();
+        const messages = await db.messages.count();
+        // Rough estimate: average 5KB per project, 1KB per message
+        const estimatedBytes = projects * 5000 + messages * 1000;
+        setStorageSize(`~${formatBytes(estimatedBytes)} (${projects} projects, ${messages} messages)`);
+      } catch (error) {
+        console.error("Failed to calculate storage:", error);
+        setStorageSize("Unable to calculate");
+      }
+    }
+
+    calculateStorage();
+  }, []);
 
   return (
     <div className="space-y-6">
@@ -109,7 +147,7 @@ export default function SettingsPage() {
               </p>
             </div>
             <span className="text-sm text-muted-foreground">
-              Calculating...
+              {storageSize}
             </span>
           </div>
         </CardContent>
