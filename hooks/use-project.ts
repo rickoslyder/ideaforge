@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { useLocalProject, updateLocalProject, updateProjectPhase } from "@/lib/local-db/hooks";
 import { getDb } from "@/lib/local-db/client";
 import type { LocalProject } from "@/lib/local-db/schema";
@@ -11,17 +11,33 @@ export function useProject(localId: string) {
   const localProject = useLocalProject(localId);
   const [serverProject, setServerProject] = useState<ProjectDetail | null>(null);
   const [isLoadingFromServer, setIsLoadingFromServer] = useState(false);
+  const [serverFetchDone, setServerFetchDone] = useState(false);
+  const fetchAttempted = useRef(false);
 
-  // If project not found locally, try to fetch from server
+  // Fetch from server if not found locally
+  // We use a ref to ensure we only attempt once per localId
   useEffect(() => {
-    // localProject is undefined when loading, null would mean not found
-    // We check after initial local DB check completes
-    const checkServer = async () => {
-      if (localProject === undefined) return; // Still loading from local DB
-      if (localProject !== undefined && localProject !== null) return; // Found locally
+    // Reset when localId changes
+    fetchAttempted.current = false;
+    setServerProject(null);
+    setServerFetchDone(false);
+  }, [localId]);
 
-      // Not found locally - try server
+  useEffect(() => {
+    // Skip if we found it locally
+    if (localProject) return;
+
+    // Skip if we already attempted server fetch for this localId
+    if (fetchAttempted.current) return;
+
+    // Give local DB a moment to respond, then try server
+    const timer = setTimeout(async () => {
+      // Double-check we haven't found it locally
+      if (localProject) return;
+
+      fetchAttempted.current = true;
       setIsLoadingFromServer(true);
+
       try {
         const response = await fetch(`/api/projects/${localId}`);
         if (response.ok) {
@@ -69,10 +85,11 @@ export function useProject(localId: string) {
         console.error("Failed to fetch project from server:", error);
       } finally {
         setIsLoadingFromServer(false);
+        setServerFetchDone(true);
       }
-    };
+    }, 100); // Small delay to let local DB respond first
 
-    checkServer();
+    return () => clearTimeout(timer);
   }, [localId, localProject]);
 
   const project: ProjectDetail | undefined = localProject
@@ -115,8 +132,10 @@ export function useProject(localId: string) {
     await updateProject({ specConfig: config });
   }
 
-  // Loading if local DB hasn't returned yet OR if we're fetching from server
-  const isLoading = localProject === undefined || isLoadingFromServer;
+  // Loading if:
+  // 1. We're fetching from server
+  // 2. Or we haven't found locally AND haven't tried server yet
+  const isLoading = isLoadingFromServer || (!localProject && !serverFetchDone);
 
   return {
     project,
