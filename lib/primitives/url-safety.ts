@@ -349,13 +349,6 @@ export function validateOutboundUrlSyntax(
       ? 443
       : 80;
 
-  if (!Number.isInteger(effectivePort) || !isAllowedOutboundPort(effectivePort, allowLocalOllama)) {
-    return {
-      ok: false,
-      reason: `Port ${effectivePort} is not permitted by outbound URL policy`,
-    };
-  }
-
   const isLoopbackTarget = isStrictLoopbackHostname(normalizedHostname);
 
   // If http: is only allowed for local Ollama, reject http: for non-loopback hosts
@@ -370,12 +363,25 @@ export function validateOutboundUrlSyntax(
     if (!allowLocalOllama) {
       return { ok: false, reason: "Loopback/localhost targets are not allowed" };
     }
+    if (!Number.isInteger(effectivePort) || !isAllowedOutboundPort(effectivePort, true)) {
+      return {
+        ok: false,
+        reason: `Port ${effectivePort} is not permitted for local Ollama targets`,
+      };
+    }
     return {
       ok: true,
       url: parsed,
       hostname: normalizedHostname,
       port: effectivePort,
       isLoopbackTarget: true,
+    };
+  }
+
+  if (!Number.isInteger(effectivePort) || !isAllowedOutboundPort(effectivePort, false)) {
+    return {
+      ok: false,
+      reason: `Port ${effectivePort} is not permitted by outbound URL policy`,
     };
   }
 
@@ -551,4 +557,60 @@ export function redactSecrets(input: string): string {
     .replace(/\b(idfc_[A-Za-z0-9]{8,})\b/g, "[REDACTED_TOKEN]")
     .replace(/\b(whsec_[A-Za-z0-9+/=]{8,})\b/g, "[REDACTED_SECRET]")
     .replace(/([?&](?:key|api_key|token|secret)=)[^&\s]+/gi, "$1[REDACTED]");
+}
+
+function normalizeAllowedOrigin(raw: string): string | null {
+  const entry = raw.trim();
+  if (!entry || entry === "*" || entry === "null") return null;
+  try {
+    const parsed = new URL(entry);
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      return parsed.origin;
+    }
+    if (
+      (parsed.protocol === "chrome-extension:" || parsed.protocol === "moz-extension:") &&
+      parsed.host
+    ) {
+      return `${parsed.protocol}//${parsed.host}`;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolve an explicit or same-origin CORS origin for Quick Capture preflight.
+ * Never returns wildcard "*". Returns null when the Origin header is not allowlisted.
+ */
+export function resolveAllowedCaptureOrigin(
+  requestOrigin: string | null | undefined,
+  sameOrigin: string,
+  configuredOriginsCsv?: string | null,
+  appUrl?: string | null
+): string | null {
+  const trimmed = requestOrigin?.trim();
+  if (!trimmed) {
+    return sameOrigin;
+  }
+
+  const normalizedRequestOrigin = normalizeAllowedOrigin(trimmed);
+  if (!normalizedRequestOrigin) {
+    return null;
+  }
+
+  const allowedOrigins = new Set<string>([sameOrigin]);
+  if (appUrl?.trim()) {
+    const normalizedApp = normalizeAllowedOrigin(appUrl);
+    if (normalizedApp) allowedOrigins.add(normalizedApp);
+  }
+
+  if (configuredOriginsCsv?.trim()) {
+    for (const rawEntry of configuredOriginsCsv.split(",")) {
+      const normalized = normalizeAllowedOrigin(rawEntry);
+      if (normalized) allowedOrigins.add(normalized);
+    }
+  }
+
+  return allowedOrigins.has(normalizedRequestOrigin) ? normalizedRequestOrigin : null;
 }

@@ -48,6 +48,12 @@ function parseTimestampMs(ts: string | null | undefined): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
+function resolveEntityTimestamp(
+  entity: EntityWithTimestamp
+): string | null | undefined {
+  return entity.updated_at ?? entity.created_at;
+}
+
 // Detect if there's a conflict between local and remote versions
 export function detectConflict(
   local: EntityWithTimestamp,
@@ -60,8 +66,8 @@ export function detectConflict(
   }
 
   const lastSync = parseTimestampMs(lastSyncedAt);
-  const localUpdated = parseTimestampMs(local.updated_at);
-  const remoteUpdated = parseTimestampMs(remote.updated_at);
+  const localUpdated = parseTimestampMs(resolveEntityTimestamp(local));
+  const remoteUpdated = parseTimestampMs(resolveEntityTimestamp(remote));
 
   return (localUpdated > lastSync || localHasPending) && remoteUpdated > lastSync;
 }
@@ -79,8 +85,8 @@ export function createConflict(
     entityId,
     localData: local,
     remoteData: remote,
-    localUpdatedAt: local.updated_at || new Date().toISOString(),
-    remoteUpdatedAt: remote.updated_at || new Date().toISOString(),
+    localUpdatedAt: resolveEntityTimestamp(local) || new Date().toISOString(),
+    remoteUpdatedAt: resolveEntityTimestamp(remote) || new Date().toISOString(),
   };
 }
 
@@ -91,8 +97,8 @@ export function autoResolve(
   strategy: LegacyOrCanonicalConflictStrategy = "latest-wins"
 ): { winner: "local" | "remote"; outcome: ConflictOutcome; data: EntityWithTimestamp } {
   const canonicalStrategy = normalizeStrategy(strategy);
-  const localTime = parseTimestampMs(local.updated_at);
-  const remoteTime = parseTimestampMs(remote.updated_at);
+  const localTime = parseTimestampMs(resolveEntityTimestamp(local));
+  const remoteTime = parseTimestampMs(resolveEntityTimestamp(remote));
   const relation = compareSyncTimestamps(localTime, remoteTime);
   const outcome = resolveConflictOutcome(canonicalStrategy, relation);
 

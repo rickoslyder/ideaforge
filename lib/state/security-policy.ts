@@ -16,7 +16,7 @@ export const SAFE_HREF_SCHEMES = ["https:", "http:", "mailto:"] as const;
 export type SafeHrefScheme = (typeof SAFE_HREF_SCHEMES)[number];
 
 export const OUTBOUND_STANDARD_PORTS = [443, 80] as const;
-export const OLLAMA_ALLOWED_PORTS = [11434, 443, 80] as const;
+export const OLLAMA_ALLOWED_PORTS = [11434] as const;
 
 export const OUTBOUND_FETCH_LIMITS = {
   maxRedirects: 3,

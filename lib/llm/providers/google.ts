@@ -67,7 +67,11 @@ export class GoogleProvider implements LLMClient {
       throw new Error(`Google API error (HTTP ${response.status})`);
     }
 
-    const data = await readBoundedResponseJson<GoogleGenerateResponse>(response);
+    const data = await readBoundedResponseJson<GoogleGenerateResponse>(
+      response,
+      undefined,
+      { signal: request.signal }
+    );
     const candidate = data.candidates?.[0];
 
     return {
@@ -124,7 +128,7 @@ export class GoogleProvider implements LLMClient {
     let inputTokens: number | undefined;
     let outputTokens: number | undefined;
 
-    for await (const data of parseSSEStream(reader)) {
+    for await (const data of parseSSEStream(reader, request.signal)) {
       if (request.signal?.aborted) break;
       try {
         const parsed = JSON.parse(data);

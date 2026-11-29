@@ -58,7 +58,11 @@ export class CustomProvider implements LLMClient {
       throw new Error(`Custom API error (HTTP ${response.status})`);
     }
 
-    const data = await readBoundedResponseJson<CustomChatCompletionResponse>(response);
+    const data = await readBoundedResponseJson<CustomChatCompletionResponse>(
+      response,
+      undefined,
+      { signal: request.signal }
+    );
     const choice = data.choices?.[0];
 
     return {
@@ -102,7 +106,7 @@ export class CustomProvider implements LLMClient {
     let inputTokens: number | undefined;
     let outputTokens: number | undefined;
 
-    for await (const data of parseSSEStream(reader)) {
+    for await (const data of parseSSEStream(reader, request.signal)) {
       if (request.signal?.aborted) break;
       try {
         const parsed = JSON.parse(data);

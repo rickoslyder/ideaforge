@@ -26,10 +26,14 @@ export const IGNORED_DIRS = new Set([
 export const EXPECTED_TLA_SHA256 =
   "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88";
 
+export const EXPECTED_ELAN_SHA256 =
+  "42b94d4244e8353142c456ec0e4ca6528fd898a6c604d4059f494e706e431f63";
+
 export const BANNED_LEAN_TOKENS = new Set([
   "sorry",
   "admit",
   "axiom",
+  "opaque",
   "example",
   "native_decide",
   "sorryAx",
@@ -38,15 +42,20 @@ export const BANNED_LEAN_TOKENS = new Set([
 ]);
 
 const SERVER_RAW_FETCH_ROOTS = [
+  "middleware.ts",
   "app/api/",
   "lib/extraction/",
   "lib/llm/providers/",
+  "lib/llm/client.ts",
+  "lib/llm/streaming.ts",
   "lib/db/",
   "lib/crypto/",
   "lib/auth/",
   "lib/sync/push.ts",
   "lib/sync/pull.ts",
 ];
+
+const GLOBAL_RECEIVER_NAMES = new Set(["globalThis", "window", "self", "global"]);
 
 const HARDCODED_HOME_RE = new RegExp(["/", "home", "/[A-Za-z0-9._-]+"].join(""));
 
@@ -67,15 +76,134 @@ function walkFiles(rootDir, predicate, relPrefix = "") {
   return results;
 }
 
+function unwrapExpression(expr) {
+  let current = expr;
+  while (current) {
+    if (ts.isParenthesizedExpression(current)) {
+      current = current.expression;
+    } else if (ts.isAsExpression(current)) {
+      current = current.expression;
+    } else if (ts.isTypeAssertionExpression(current)) {
+      current = current.expression;
+    } else if (ts.isNonNullExpression(current)) {
+      current = current.expression;
+    } else if (ts.isSatisfiesExpression(current)) {
+      current = current.expression;
+    } else if (
+      ts.isBinaryExpression(current) &&
+      current.operatorToken.kind === ts.SyntaxKind.CommaToken
+    ) {
+      current = current.right;
+    } else {
+      break;
+    }
+  }
+  return current;
+}
+
+function extractStaticStringKey(expr) {
+  if (!expr) return null;
+  const unwrapped = unwrapExpression(expr);
+  if (
+    ts.isStringLiteral(unwrapped) ||
+    ts.isNoSubstitutionTemplateLiteral(unwrapped)
+  ) {
+    return unwrapped.text;
+  }
+  return null;
+}
+
+function isGlobalReceiver(expr) {
+  if (!expr) return false;
+  const unwrapped = unwrapExpression(expr);
+  return ts.isIdentifier(unwrapped) && GLOBAL_RECEIVER_NAMES.has(unwrapped.text);
+}
+
+function isInsideTypeNode(node) {
+  let curr = node.parent;
+  while (curr) {
+    if (ts.isTypeNode(curr) || ts.isTypeParameterDeclaration(curr)) {
+      return true;
+    }
+    if (
+      ts.isInterfaceDeclaration(curr) ||
+      ts.isTypeAliasDeclaration(curr) ||
+      ts.isTypeLiteralNode(curr)
+    ) {
+      return true;
+    }
+    curr = curr.parent;
+  }
+  return false;
+}
+
+function isIdentifierInValuePosition(node) {
+  const parent = node.parent;
+  if (!parent) return false;
+  if (isInsideTypeNode(node)) return false;
+
+  // Property access member name (`obj.name`) is handled by PropertyAccessExpression check
+  if (ts.isPropertyAccessExpression(parent) && parent.name === node) return false;
+  // Object property key (`{ key: val }`) is not a variable reference
+  if (ts.isPropertyAssignment(parent) && parent.name === node) return false;
+  // Declaration names / bindings / labels / imports / exports
+  if (
+    (ts.isVariableDeclaration(parent) && parent.name === node) ||
+    (ts.isParameter(parent) && parent.name === node) ||
+    (ts.isFunctionDeclaration(parent) && parent.name === node) ||
+    (ts.isFunctionExpression(parent) && parent.name === node) ||
+    (ts.isClassDeclaration(parent) && parent.name === node) ||
+    (ts.isClassExpression(parent) && parent.name === node) ||
+    (ts.isMethodDeclaration(parent) && parent.name === node) ||
+    (ts.isPropertyDeclaration(parent) && parent.name === node) ||
+    (ts.isGetAccessorDeclaration(parent) && parent.name === node) ||
+    (ts.isSetAccessorDeclaration(parent) && parent.name === node) ||
+    (ts.isEnumDeclaration(parent) && parent.name === node) ||
+    (ts.isEnumMember(parent) && parent.name === node) ||
+    (ts.isBindingElement(parent) && (parent.name === node || parent.propertyName === node)) ||
+    ts.isImportSpecifier(parent) ||
+    ts.isExportSpecifier(parent) ||
+    ts.isImportClause(parent) ||
+    ts.isNamespaceImport(parent) ||
+    ts.isNamespaceExport(parent) ||
+    (ts.isLabeledStatement(parent) && parent.label === node) ||
+    (ts.isBreakStatement(parent) && parent.label === node) ||
+    (ts.isContinueStatement(parent) && parent.label === node) ||
+    (ts.isJsxAttribute(parent) && parent.name === node) ||
+    (ts.isJsxOpeningElement(parent) && parent.tagName === node) ||
+    (ts.isJsxClosingElement(parent) && parent.tagName === node) ||
+    (ts.isJsxSelfClosingElement(parent) && parent.tagName === node)
+  ) {
+    return false;
+  }
+
+  return true;
+}
+
+function extractPropertyNameText(nameNode) {
+  if (!nameNode) return null;
+  if (ts.isIdentifier(nameNode)) return nameNode.text;
+  if (ts.isStringLiteral(nameNode) || ts.isNoSubstitutionTemplateLiteral(nameNode)) {
+    return nameNode.text;
+  }
+  if (ts.isComputedPropertyName(nameNode)) {
+    return extractStaticStringKey(nameNode.expression);
+  }
+  return null;
+}
+
 /**
  * TypeScript Compiler API AST scanner:
  * - Zero explicit `any`
- * - Zero `eval(...)`, `new Function(...)`, `Function(...)`, `dangerouslySetInnerHTML`, `.innerHTML`/`.outerHTML`
- * - Zero raw `fetch(...)` in server directories outside Layer-0 `lib/primitives/http-safe.ts`
+ * - Zero `eval(...)`, `new Function(...)`, `Function(...)`, aliases, or `.constructor(...)` dynamic execution
+ * - Zero `dangerouslySetInnerHTML` (JSX attr, string/computed/shorthand object keys, property/element access)
+ * - Zero `.innerHTML`/`.outerHTML` (property or bracket/template-literal access)
+ * - Zero raw `fetch(...)` / global/aliased `fetch` in server directories outside Layer-0 `lib/primitives/http-safe.ts`
  */
 export function scanTypeScriptSource(sourceText, relPath, options = {}) {
   const violations = [];
-  const checkRawFetch = options.checkRawFetch ?? SERVER_RAW_FETCH_ROOTS.some((p) => relPath.startsWith(p));
+  const checkRawFetch =
+    options.checkRawFetch ?? SERVER_RAW_FETCH_ROOTS.some((p) => relPath.startsWith(p));
   const scriptKind = relPath.endsWith(".tsx")
     ? ts.ScriptKind.TSX
     : relPath.endsWith(".jsx")
@@ -109,103 +237,127 @@ export function scanTypeScriptSource(sourceText, relPath, options = {}) {
       addViolation("no-explicit-any", node, "Explicit `any` type is forbidden");
     }
 
-    // 2. Dangerous dynamic execution: eval(...) / Function(...) / new Function(...)
-    if (ts.isCallExpression(node)) {
-      const expr = node.expression;
-      if (ts.isIdentifier(expr)) {
-        if (expr.text === "eval") {
-          addViolation("no-eval", node, "`eval()` is forbidden");
-        } else if (expr.text === "Function") {
-          addViolation("no-function-ctor", node, "`Function()` constructor is forbidden");
-        } else if (checkRawFetch && expr.text === "fetch") {
+    // 2. Standalone / aliased / parenthesized / comma-expression value references to eval, Function, or server fetch
+    if (ts.isIdentifier(node) && isIdentifierInValuePosition(node)) {
+      if (node.text === "eval") {
+        addViolation("no-eval", node, "`eval` reference/invocation is forbidden");
+      } else if (node.text === "Function") {
+        addViolation("no-function-ctor", node, "`Function` constructor reference/invocation is forbidden");
+      } else if (checkRawFetch && node.text === "fetch") {
+        addViolation(
+          "no-raw-server-fetch",
+          node,
+          "Raw `fetch` forbidden in server code; use Layer-0 `safeFetch` from lib/primitives/http-safe.ts"
+        );
+      }
+    }
+
+    // 3. Property access sinks (handles `(globalThis).fetch`, `global.fetch`, `*.eval`, `*.Function`, `*.innerHTML`, etc.)
+    if (ts.isPropertyAccessExpression(node)) {
+      const propName = node.name.text;
+      if (propName === "eval") {
+        addViolation("no-eval", node, "Indirect `.eval` access/invocation is forbidden");
+      } else if (propName === "Function") {
+        addViolation("no-function-ctor", node, "Indirect `.Function` access/invocation is forbidden");
+      } else if (checkRawFetch && propName === "fetch" && isGlobalReceiver(node.expression)) {
+        addViolation(
+          "no-raw-server-fetch",
+          node,
+          "Raw global `.fetch` forbidden in server code; use Layer-0 `safeFetch`"
+        );
+      } else if (propName === "innerHTML" || propName === "outerHTML") {
+        addViolation("no-inner-html", node, `\`${propName}\` sink is forbidden`);
+      } else if (propName === "dangerouslySetInnerHTML") {
+        addViolation("no-dangerous-html", node, "`dangerouslySetInnerHTML` sink is forbidden");
+      }
+    }
+
+    // 4. Bracket / template-literal element access sinks (`globalThis[`fetch`]`, `window[`eval`]`, `el[`innerHTML`]`, etc.)
+    if (ts.isElementAccessExpression(node) && node.argumentExpression) {
+      const key = extractStaticStringKey(node.argumentExpression);
+      if (key === "eval") {
+        addViolation("no-eval", node, "Bracket `['eval']` access/invocation is forbidden");
+      } else if (key === "Function") {
+        addViolation("no-function-ctor", node, "Bracket `['Function']` access/invocation is forbidden");
+      } else if (checkRawFetch && key === "fetch" && isGlobalReceiver(node.expression)) {
+        addViolation(
+          "no-raw-server-fetch",
+          node,
+          "Bracket global `['fetch']` forbidden in server code; use Layer-0 `safeFetch`"
+        );
+      } else if (key === "innerHTML" || key === "outerHTML") {
+        addViolation("no-inner-html", node, `Bracket \`${key}\` sink is forbidden`);
+      } else if (key === "dangerouslySetInnerHTML") {
+        addViolation("no-dangerous-html", node, "Bracket `dangerouslySetInnerHTML` sink is forbidden");
+      }
+    }
+
+    // 5. Dynamic `.constructor(...)` / `['constructor'](...)` invocation (e.g. `(() => {}).constructor("return 1")()`)
+    if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
+      const callee = unwrapExpression(node.expression);
+      if (ts.isPropertyAccessExpression(callee) && callee.name.text === "constructor") {
+        addViolation(
+          "no-function-ctor",
+          node,
+          "Dynamic `.constructor()` invocation is forbidden"
+        );
+      } else if (
+        ts.isElementAccessExpression(callee) &&
+        extractStaticStringKey(callee.argumentExpression) === "constructor"
+      ) {
+        addViolation(
+          "no-function-ctor",
+          node,
+          "Dynamic `['constructor']()` invocation is forbidden"
+        );
+      }
+    }
+
+    // 6. Object destructuring aliases from global receivers (`const { fetch: f, eval: e, Function: F } = globalThis`)
+    if (
+      ts.isVariableDeclaration(node) &&
+      ts.isObjectBindingPattern(node.name) &&
+      node.initializer &&
+      isGlobalReceiver(node.initializer)
+    ) {
+      for (const el of node.name.elements) {
+        const key = el.propertyName
+          ? extractPropertyNameText(el.propertyName)
+          : ts.isIdentifier(el.name)
+            ? el.name.text
+            : null;
+        if (key === "eval") {
+          addViolation("no-eval", el, "Destructuring `eval` from global object is forbidden");
+        } else if (key === "Function") {
+          addViolation("no-function-ctor", el, "Destructuring `Function` from global object is forbidden");
+        } else if (checkRawFetch && key === "fetch") {
           addViolation(
             "no-raw-server-fetch",
-            node,
-            "Raw `fetch()` forbidden in server code; use Layer-0 `safeFetch` from lib/primitives/http-safe.ts"
+            el,
+            "Destructuring `fetch` from global object is forbidden in server code"
           );
         }
-      } else if (ts.isPropertyAccessExpression(expr)) {
-        if (expr.name.text === "eval") {
-          addViolation("no-eval", node, "Indirect `.eval()` is forbidden");
-        } else if (expr.name.text === "Function") {
-          addViolation("no-function-ctor", node, "Indirect `.Function()` constructor is forbidden");
-        } else if (checkRawFetch && expr.name.text === "fetch") {
-          const base = expr.expression.getText(sf);
-          if (base === "globalThis" || base === "window" || base === "self") {
-            addViolation(
-              "no-raw-server-fetch",
-              node,
-              "Raw `globalThis.fetch()` forbidden in server code; use Layer-0 `safeFetch`"
-            );
-          }
-        }
-      } else if (
-        ts.isElementAccessExpression(expr) &&
-        expr.argumentExpression &&
-        ts.isStringLiteral(expr.argumentExpression)
-      ) {
-        const key = expr.argumentExpression.text;
-        if (key === "eval") {
-          addViolation("no-eval", node, "Bracket `['eval']()` is forbidden");
-        } else if (key === "Function") {
-          addViolation("no-function-ctor", node, "Bracket `['Function']()` is forbidden");
-        } else if (checkRawFetch && key === "fetch") {
-          const base = expr.expression.getText(sf);
-          if (base === "globalThis" || base === "window" || base === "self") {
-            addViolation(
-              "no-raw-server-fetch",
-              node,
-              "Bracket `globalThis['fetch']()` forbidden in server code; use Layer-0 `safeFetch`"
-            );
-          }
-        }
       }
     }
 
-    if (ts.isNewExpression(node)) {
-      const expr = node.expression;
-      if (ts.isIdentifier(expr) && expr.text === "Function") {
-        addViolation("no-function-ctor", node, "`new Function()` is forbidden");
-      } else if (ts.isPropertyAccessExpression(expr) && expr.name.text === "Function") {
-        addViolation("no-function-ctor", node, "`new *.Function()` is forbidden");
-      } else if (
-        ts.isElementAccessExpression(expr) &&
-        expr.argumentExpression &&
-        ts.isStringLiteral(expr.argumentExpression) &&
-        expr.argumentExpression.text === "Function"
-      ) {
-        addViolation("no-function-ctor", node, "`new *['Function']()` is forbidden");
-      }
-    }
-
-    // 3. Dangerous DOM HTML injection sinks
+    // 7. Dangerous DOM HTML injection sinks (`dangerouslySetInnerHTML` via JSX, string key, computed key, or shorthand spread)
     if (ts.isJsxAttribute(node) && node.name.getText(sf) === "dangerouslySetInnerHTML") {
       addViolation("no-dangerous-html", node, "`dangerouslySetInnerHTML` is forbidden");
     }
+    if (ts.isPropertyAssignment(node)) {
+      const propKey = extractPropertyNameText(node.name);
+      if (propKey === "dangerouslySetInnerHTML") {
+        addViolation("no-dangerous-html", node, "`dangerouslySetInnerHTML` property is forbidden");
+      }
+    }
     if (
-      ts.isPropertyAssignment(node) &&
-      ts.isIdentifier(node.name) &&
+      ts.isShorthandPropertyAssignment(node) &&
       node.name.text === "dangerouslySetInnerHTML"
     ) {
-      addViolation("no-dangerous-html", node, "`dangerouslySetInnerHTML` is forbidden");
-    }
-    if (
-      ts.isPropertyAccessExpression(node) &&
-      (node.name.text === "innerHTML" || node.name.text === "outerHTML")
-    ) {
-      addViolation("no-inner-html", node, `\`${node.name.text}\` sink is forbidden`);
-    }
-    if (
-      ts.isElementAccessExpression(node) &&
-      node.argumentExpression &&
-      ts.isStringLiteral(node.argumentExpression) &&
-      (node.argumentExpression.text === "innerHTML" ||
-        node.argumentExpression.text === "outerHTML")
-    ) {
       addViolation(
-        "no-inner-html",
+        "no-dangerous-html",
         node,
-        `Bracket \`${node.argumentExpression.text}\` sink is forbidden`
+        "Shorthand `dangerouslySetInnerHTML` property is forbidden"
       );
     }
 
@@ -235,13 +387,15 @@ function isIdentContinue(ch) {
 }
 
 /**
- * Full character-level Lean 4 lexer handling:
+ * Full character/code-point-level Lean 4 lexer handling:
  * - Line comments `-- ...\n`
  * - Nested block comments `/- ... /- ... -/ ... -/`
  * - Raw string literals `r#*"..."#*`
- * - Recursive interpolated string literals `[A-Za-z0-9_]*!"...{expr}..."` WITHOUT blanking `{...}`
+ * - Recursive interpolated string literals `[A-Za-z0-9_]*!<trivia>"...{expr}..."`
+ *   skipping whitespace AND line/block comments between `!` and `"` WITHOUT blanking `{...}`
  * - Standard double-quoted strings with escapes (`\"`, `\\`, `\xNN`, `\uNNNN`)
- * - Character literals (`'a'`, `'"'`, `'\''`, `'\x22'`, `'\u0022'`) without colliding with primed identifiers (`x'`)
+ * - Character literals including non-BMP Unicode code points (`'😀'`, `'"'`, `'\''`, `'\x22'`, `'\u0022'`)
+ *   without colliding with primed identifiers (`x'`)
  * - Escaped identifiers `«...»`
  *
  * Returns array of `{ text, line, col }` code identifier tokens outside comments and string text.
@@ -253,7 +407,7 @@ export function lexLeanIdentifiers(source) {
   let line = 1;
   let col = 1;
 
-  function advance(count = 1) {
+  function advanceUnits(count = 1) {
     for (let k = 0; k < count && i < n; k++) {
       if (source[i] === "\n") {
         line++;
@@ -265,25 +419,39 @@ export function lexLeanIdentifiers(source) {
     }
   }
 
+  function advanceCodePoint() {
+    if (i >= n) return;
+    const cp = source.codePointAt(i);
+    if (cp === 0x0a) {
+      line++;
+      col = 1;
+      i += 1;
+      return;
+    }
+    const units = cp !== undefined && cp > 0xffff ? 2 : 1;
+    col++;
+    i += units;
+  }
+
   function skipLineComment() {
     while (i < n && source[i] !== "\n") {
-      advance(1);
+      advanceCodePoint();
     }
   }
 
   function skipNestedBlockComment() {
     // Assumes positioned at `/-`
-    advance(2);
+    advanceUnits(2);
     let depth = 1;
     while (i < n && depth > 0) {
       if (source[i] === "/" && source[i + 1] === "-") {
         depth++;
-        advance(2);
+        advanceUnits(2);
       } else if (source[i] === "-" && source[i + 1] === "/") {
         depth--;
-        advance(2);
+        advanceUnits(2);
       } else {
-        advance(1);
+        advanceCodePoint();
       }
     }
   }
@@ -291,35 +459,35 @@ export function lexLeanIdentifiers(source) {
   function consumeEscapeSequence() {
     // Assumes positioned at `\`
     if (i >= n) return;
-    advance(1); // consume `\`
+    advanceUnits(1); // consume `\`
     if (i >= n) return;
     const ch = source[i];
     if (ch === "x") {
-      advance(1);
+      advanceUnits(1);
       for (let k = 0; k < 2 && i < n && /[0-9a-fA-F]/.test(source[i]); k++) {
-        advance(1);
+        advanceUnits(1);
       }
     } else if (ch === "u") {
-      advance(1);
+      advanceUnits(1);
       for (let k = 0; k < 4 && i < n && /[0-9a-fA-F]/.test(source[i]); k++) {
-        advance(1);
+        advanceUnits(1);
       }
     } else {
-      advance(1);
+      advanceCodePoint();
     }
   }
 
   function skipStandardString() {
     // Assumes positioned at `"`
-    advance(1);
+    advanceUnits(1);
     while (i < n) {
       if (source[i] === "\\") {
         consumeEscapeSequence();
       } else if (source[i] === '"') {
-        advance(1);
+        advanceUnits(1);
         return;
       } else {
-        advance(1);
+        advanceCodePoint();
       }
     }
   }
@@ -336,14 +504,14 @@ export function lexLeanIdentifiers(source) {
     if (j >= n || source[j] !== '"') return false;
 
     // Advance past `r#*"`
-    advance(1 + hashes + 1);
+    advanceUnits(1 + hashes + 1);
     const closing = '"' + "#".repeat(hashes);
     while (i < n) {
       if (source.startsWith(closing, i)) {
-        advance(closing.length);
+        advanceUnits(closing.length);
         return true;
       }
-      advance(1);
+      advanceCodePoint();
     }
     return true;
   }
@@ -371,50 +539,75 @@ export function lexLeanIdentifiers(source) {
           hex++;
         }
       } else {
-        j += 1;
+        const escCp = source.codePointAt(j);
+        j += escCp !== undefined && escCp > 0xffff ? 2 : 1;
       }
       if (j < n && source[j] === "'") {
-        advance(j - i + 1);
+        advanceUnits(j - i + 1);
         return true;
       }
       return false;
     }
 
-    if (i + 2 < n && source[i + 1] !== "\n" && source[i + 1] !== "'" && source[i + 2] === "'") {
-      advance(3);
+    // Handle full Unicode scalar values (including non-BMP surrogate pairs like '😀')
+    const cp = source.codePointAt(i + 1);
+    if (cp === undefined) return false;
+    const charUnits = cp > 0xffff ? 2 : 1;
+    if (
+      i + 1 + charUnits < n &&
+      cp !== 0x0a &&
+      cp !== 0x27 &&
+      source[i + 1 + charUnits] === "'"
+    ) {
+      advanceUnits(1 + charUnits + 1);
       return true;
     }
     return false;
   }
 
   function lexInterpolatedString() {
-    // Assumes positioned at `"` immediately following `[A-Za-z0-9_]*!`
-    advance(1); // consume opening `"`
+    // Assumes positioned at `"` immediately following `[A-Za-z0-9_]*!<trivia>`
+    advanceUnits(1); // consume opening `"`
     while (i < n) {
       if (source[i] === "\\") {
         consumeEscapeSequence();
       } else if (source[i] === '"') {
-        advance(1);
+        advanceUnits(1);
         return;
       } else if (source[i] === "{") {
-        advance(1); // enter Lean interpolation expression
+        advanceUnits(1); // enter Lean interpolation expression
         lexCodeBlock(true);
       } else {
-        advance(1);
+        advanceCodePoint();
       }
     }
   }
 
-  function tryConsumeWhitespaceThenInterpolatedString() {
-    let j = i;
-    while (j < n && /\s/.test(source[j])) {
-      j++;
+  function tryConsumeTriviaThenInterpolatedString() {
+    const savedI = i;
+    const savedLine = line;
+    const savedCol = col;
+
+    while (i < n) {
+      if (/\s/.test(source[i])) {
+        advanceCodePoint();
+      } else if (source[i] === "-" && source[i + 1] === "-") {
+        skipLineComment();
+      } else if (source[i] === "/" && source[i + 1] === "-") {
+        skipNestedBlockComment();
+      } else {
+        break;
+      }
     }
-    if (j < n && source[j] === '"') {
-      advance(j - i);
+
+    if (i < n && source[i] === '"') {
       lexInterpolatedString();
       return true;
     }
+
+    i = savedI;
+    line = savedLine;
+    col = savedCol;
     return false;
   }
 
@@ -440,11 +633,11 @@ export function lexLeanIdentifiers(source) {
       // Track nested braces inside an interpolation `{ ... }`
       if (ch === "{") {
         if (stopOnClosingBrace) braceDepth++;
-        advance(1);
+        advanceUnits(1);
         continue;
       }
       if (ch === "}") {
-        advance(1);
+        advanceUnits(1);
         if (stopOnClosingBrace) {
           if (braceDepth === 0) return;
           braceDepth--;
@@ -456,26 +649,26 @@ export function lexLeanIdentifiers(source) {
       if (ch === "«") {
         const startLine = line;
         const startCol = col;
-        advance(1);
-        let ident = "";
+        advanceUnits(1);
+        const startIdent = i;
         while (i < n && source[i] !== "»") {
-          ident += source[i];
-          advance(1);
+          advanceCodePoint();
         }
-        if (i < n && source[i] === "»") advance(1);
+        const ident = source.slice(startIdent, i);
+        if (i < n && source[i] === "»") advanceUnits(1);
         if (ident) {
           tokens.push({ text: ident, line: startLine, col: startCol });
         }
         continue;
       }
 
-      // Character literal (e.g. `'"'`, `'\x22'`, `'a'`)
+      // Character literal (e.g. `'😀'`, `'"'`, `'\x22'`, `'a'`)
       if (ch === "'") {
         const prev = i > 0 ? source[i - 1] : "";
         if (!isIdentContinue(prev) && trySkipCharLiteral()) {
           continue;
         }
-        advance(1);
+        advanceUnits(1);
         continue;
       }
 
@@ -484,10 +677,10 @@ export function lexLeanIdentifiers(source) {
         continue;
       }
 
-      // Prefix-less interpolated string `!"..."` or `! "..."`
+      // Prefix-less interpolated string `!"..."` or `! /- c -/ "..."`
       if (ch === "!") {
-        advance(1); // consume `!`
-        if (tryConsumeWhitespaceThenInterpolatedString()) {
+        advanceUnits(1); // consume `!`
+        if (tryConsumeTriviaThenInterpolatedString()) {
           continue;
         }
         continue;
@@ -499,46 +692,48 @@ export function lexLeanIdentifiers(source) {
         continue;
       }
 
-      // Digit-prefixed interpolated macro `[A-Za-z0-9_]+!\s*"..."` edge case
+      // Digit-prefixed interpolated macro `[A-Za-z0-9_]+!<trivia>"..."` edge case
       if (ch >= "0" && ch <= "9") {
-        let j = i;
-        while (j < n && /[A-Za-z0-9_]/.test(source[j])) j++;
-        if (j < n && source[j] === "!") {
-          let k = j + 1;
-          while (k < n && /\s/.test(source[k])) k++;
-          if (k < n && source[k] === '"') {
-            advance(k - i);
-            lexInterpolatedString();
+        const savedI = i;
+        const savedLine = line;
+        const savedCol = col;
+        while (i < n && /[A-Za-z0-9_]/.test(source[i])) advanceUnits(1);
+        if (i < n && source[i] === "!") {
+          advanceUnits(1);
+          if (tryConsumeTriviaThenInterpolatedString()) {
             continue;
           }
         }
-        advance(1);
+        i = savedI;
+        line = savedLine;
+        col = savedCol;
+        advanceUnits(1);
         continue;
       }
 
-      // Identifier or interpolated string prefix `[A-Za-z0-9_]+!\s*"..."`
+      // Identifier or interpolated string prefix `[A-Za-z0-9_]+!<trivia>"..."`
       if (isIdentStart(ch)) {
         const startIdx = i;
         const startLine = line;
         const startCol = col;
         while (i < n && isIdentContinue(source[i])) {
-          advance(1);
+          advanceUnits(1);
         }
         const word = source.slice(startIdx, i);
 
-        // If identifier ends with `!` followed by optional whitespace and `"`,
-        // this is `[A-Za-z0-9_]+!\s*"..."` — lex recursively WITHOUT blanking `{...}`!
-        if (word.endsWith("!") && tryConsumeWhitespaceThenInterpolatedString()) {
+        // If identifier ends with `!` followed by optional whitespace/comments and `"`,
+        // this is `[A-Za-z0-9_]+!<trivia>"..."` — lex recursively WITHOUT blanking `{...}`!
+        if (word.endsWith("!") && tryConsumeTriviaThenInterpolatedString()) {
           continue;
         }
 
-        // Also handle identifier immediately followed by `!\s*"`
+        // Also handle identifier immediately followed by `!<trivia>"`
         if (i < n && source[i] === "!") {
           const savedI = i;
           const savedLine = line;
           const savedCol = col;
-          advance(1);
-          if (tryConsumeWhitespaceThenInterpolatedString()) {
+          advanceUnits(1);
+          if (tryConsumeTriviaThenInterpolatedString()) {
             continue;
           }
           i = savedI;
@@ -550,7 +745,7 @@ export function lexLeanIdentifiers(source) {
         continue;
       }
 
-      advance(1);
+      advanceCodePoint();
     }
   }
 
@@ -603,7 +798,19 @@ export function runAllRatchets(rootDir = REPO_ROOT, options = {}) {
   let tsFileCount = 0;
   let leanFileCount = 0;
 
-  // 1. TypeScript AST checks across app/, lib/, stores/, hooks/, contexts/, components/, types/
+  // 1. TypeScript AST checks across root middleware.ts + app/, lib/, stores/, hooks/, contexts/, components/, types/
+  const rootTsFiles = ["middleware.ts"];
+  for (const rel of rootTsFiles) {
+    const abs = path.join(rootDir, rel);
+    if (fs.existsSync(abs)) {
+      tsFileCount++;
+      const src = fs.readFileSync(abs, "utf8");
+      const checkRawFetch = SERVER_RAW_FETCH_ROOTS.some((p) => rel.startsWith(p));
+      violations.push(...scanTypeScriptSource(src, rel, { checkRawFetch }));
+      violations.push(...scanHardcodedHomePaths(src, rel));
+    }
+  }
+
   const tsDirs = ["app", "lib", "stores", "hooks", "contexts", "components", "types"];
   for (const dir of tsDirs) {
     const files = walkFiles(
@@ -643,7 +850,19 @@ export function runAllRatchets(rootDir = REPO_ROOT, options = {}) {
   }
 
   // 3. Zero hardcoded user home paths across tracked source/config/workflow/formal files
-  const scanRoots = ["app", "lib", "stores", "hooks", "contexts", "components", "types", "scripts", "formal", ".github", "tests"];
+  const scanRoots = [
+    "app",
+    "lib",
+    "stores",
+    "hooks",
+    "contexts",
+    "components",
+    "types",
+    "scripts",
+    "formal",
+    ".github",
+    "tests",
+  ];
   for (const dir of scanRoots) {
     const files = walkFiles(
       path.join(rootDir, dir),
@@ -656,7 +875,7 @@ export function runAllRatchets(rootDir = REPO_ROOT, options = {}) {
     }
   }
 
-  // 4. Verify TLA+ v1.7.4 SHA256 pin in scripts/run_tla.py and CI workflow
+  // 4. Verify TLA+ v1.7.4 & elan v4.2.4 SHA256 pins in scripts/run_tla.py and CI workflow
   const runTlaPath = path.join(rootDir, "scripts", "run_tla.py");
   if (!fs.existsSync(runTlaPath)) {
     violations.push({
@@ -708,17 +927,31 @@ export function runAllRatchets(rootDir = REPO_ROOT, options = {}) {
         message: ".github/workflows/ci.yml must pin TLA+ v1.7.4 and its verified SHA256",
       });
     }
+    if (!ciSrc.includes("v4.2.4") || !ciSrc.includes(EXPECTED_ELAN_SHA256)) {
+      violations.push({
+        rule: "elan-pin",
+        file: ".github/workflows/ci.yml",
+        line: 1,
+        col: 1,
+        message: ".github/workflows/ci.yml must pin elan v4.2.4 tarball with verified SHA256",
+      });
+    }
   }
 
   // 5. Verify Lean state-table export has zero drift (`--check`)
   if (!options.skipSubprocesses) {
     try {
-      execFileSync(process.execPath, [path.join(rootDir, "scripts", "export_state_tables.mjs"), "--check"], {
-        cwd: rootDir,
-        stdio: "pipe",
-      });
+      execFileSync(
+        process.execPath,
+        [path.join(rootDir, "scripts", "export_state_tables.mjs"), "--check"],
+        {
+          cwd: rootDir,
+          stdio: "pipe",
+        }
+      );
     } catch (err) {
-      const stderr = err && typeof err === "object" && "stderr" in err ? String(err.stderr) : String(err);
+      const stderr =
+        err && typeof err === "object" && "stderr" in err ? String(err.stderr) : String(err);
       violations.push({
         rule: "lean-export-drift",
         file: "formal/lean/IdeaforgeTables/Generated.lean",

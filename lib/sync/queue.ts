@@ -138,13 +138,16 @@ export function queueChange(
     const effectiveOp: SyncOperation =
       coalesced === "drop" ? "delete" : coalesced;
 
+    const shouldMergePayload =
+      effectiveOp === "create" ||
+      (existing.operation === "update" && effectiveOp === "update");
+
     const merged: QueuedChange = {
       ...existing,
       operation: effectiveOp,
-      data:
-        effectiveOp === "create"
-          ? mergePayloadData(existing.data, change.data)
-          : change.data,
+      data: shouldMergePayload
+        ? mergePayloadData(existing.data, change.data)
+        : change.data,
       createdAt: now,
       status: "pending",
       retryCount: 0,
@@ -159,6 +162,28 @@ export function queueChange(
   queue.push(newChange);
   saveQueue(queue);
   return newChange;
+}
+
+/**
+ * Recover any persisted "syncing" items orphaned by a tab reload or crash mid-push,
+ * transitioning them safely back to "pending" via canonical queue transitions.
+ */
+export function recoverStuckSyncingItems(): number {
+  const queue = getQueuedChanges();
+  let recoveredCount = 0;
+
+  const updated = queue.map((item) => {
+    if (item.status === "syncing" && canTransitionQueueItem("syncing", "pending")) {
+      recoveredCount++;
+      return { ...item, status: "pending" as QueueItemState };
+    }
+    return item;
+  });
+
+  if (recoveredCount > 0) {
+    saveQueue(updated);
+  }
+  return recoveredCount;
 }
 
 /**

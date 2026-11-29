@@ -20,15 +20,52 @@ export function getActiveSyncFlight(): Promise<void> | null {
   return sharedSyncFlight;
 }
 
+/**
+ * Execute `work` under a shared single-flight mutual exclusion lock.
+ * Registers `sharedSyncFlight` BEFORE invoking `work()` so synchronous callbacks
+ * or pre-await re-entry cannot start a second overlapping flight, and converts
+ * synchronous throws from `work()` into rejected Promises while releasing the lock.
+ */
 export function runSharedSyncFlight(work: () => Promise<void>): Promise<void> {
   if (sharedSyncFlight) {
     return sharedSyncFlight;
   }
-  const flight = work().finally(() => {
+
+  let resolveFlight!: () => void;
+  let rejectFlight!: (error: unknown) => void;
+  const flight = new Promise<void>((resolve, reject) => {
+    resolveFlight = resolve;
+    rejectFlight = reject;
+  });
+
+  // Register BEFORE invoking work() so any synchronous re-entrancy observes the active lock
+  sharedSyncFlight = flight;
+
+  let workPromise: Promise<void>;
+  try {
+    workPromise = Promise.resolve(work());
+  } catch (syncError) {
     if (sharedSyncFlight === flight) {
       sharedSyncFlight = null;
     }
-  });
-  sharedSyncFlight = flight;
+    rejectFlight(syncError);
+    return flight;
+  }
+
+  workPromise.then(
+    () => {
+      if (sharedSyncFlight === flight) {
+        sharedSyncFlight = null;
+      }
+      resolveFlight();
+    },
+    (error) => {
+      if (sharedSyncFlight === flight) {
+        sharedSyncFlight = null;
+      }
+      rejectFlight(error);
+    }
+  );
+
   return flight;
 }

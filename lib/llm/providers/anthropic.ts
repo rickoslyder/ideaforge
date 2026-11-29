@@ -56,7 +56,11 @@ export class AnthropicProvider implements LLMClient {
       throw new Error(`Anthropic API error (HTTP ${response.status})`);
     }
 
-    const data = await readBoundedResponseJson<AnthropicMessageResponse>(response);
+    const data = await readBoundedResponseJson<AnthropicMessageResponse>(
+      response,
+      undefined,
+      { signal: request.signal }
+    );
 
     return {
       content: data.content?.[0]?.text || "",
@@ -105,7 +109,7 @@ export class AnthropicProvider implements LLMClient {
     let inputTokens: number | undefined;
     let outputTokens: number | undefined;
 
-    for await (const data of parseSSEStream(reader)) {
+    for await (const data of parseSSEStream(reader, request.signal)) {
       if (request.signal?.aborted) break;
       try {
         const parsed = JSON.parse(data);

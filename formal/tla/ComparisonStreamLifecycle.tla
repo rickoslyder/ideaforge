@@ -113,7 +113,8 @@ FailStream(m, wGen) ==
   /\ UNCHANGED <<activeGen, abortedGen, colGen, colChunks, colSourceGens, selectedModels, mergedCommitted, mergedFromStates>>
 
 \* User clicks Stop All / unmounts component: aborts active generation.
-\* Fixed transitions EVERY streaming column to "aborted".
+\* Fixed transitions EVERY streaming column to "aborted" while keeping workers in `inFlight`
+\* so DeliverChunk explicitly exercises post-abort late chunk rejection and worker retirement.
 \* BugIncompleteAbort only aborts one chosen model, leaving another stuck in "streaming".
 AbortAll ==
   /\ activeGen > 0
@@ -124,10 +125,10 @@ AbortAll ==
        THEN \E victim \in Models :
               /\ colState[victim] = "streaming"
               /\ colState' = [colState EXCEPT ![victim] = "aborted"]
-              /\ inFlight' = inFlight \ {<<victim, activeGen>>}
+              /\ UNCHANGED inFlight
        ELSE /\ colState' = [m \in Models |->
                 IF colState[m] = "streaming" THEN "aborted" ELSE colState[m]]
-            /\ inFlight' = inFlight \ {<<m, activeGen>> : m \in Models}
+            /\ UNCHANGED inFlight
   /\ UNCHANGED <<activeGen, colGen, colChunks, colSourceGens, selectedModels, mergedCommitted, mergedFromStates>>
 
 \* User cherry-picks a section from a model column
@@ -152,6 +153,14 @@ CommitMerge ==
        IF m \in selectedModels THEN colState[m] ELSE "none"]
   /\ UNCHANGED <<activeGen, abortedGen, colState, colGen, colChunks, colSourceGens, inFlight, selectedModels>>
 
+\* Clean bounded-model quiescent terminal state (enabled ONLY when all workers drained & non-streaming)
+QuiescentDone ==
+  /\ activeGen = MaxGen
+  /\ inFlight = {}
+  /\ \A m \in Models : colState[m] # "streaming"
+  /\ (mergedCommitted \/ ~\E m \in Models : colState[m] = "completed")
+  /\ UNCHANGED vars
+
 Next ==
   \/ StartComparisonRun
   \/ \E m \in Models, g \in GenRange : DeliverChunk(m, g)
@@ -160,6 +169,7 @@ Next ==
   \/ AbortAll
   \/ \E m \in Models : SelectSection(m)
   \/ CommitMerge
+  \/ QuiescentDone
 
 Spec == Init /\ [][Next]_vars
 

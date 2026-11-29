@@ -267,9 +267,11 @@ export const useComparisonStore = create<ComparisonState>()(
 
       addCherryPick: (section) =>
         set((state) => {
-          const col = state.columns[section.modelId];
-          // Prevent cherry-picking from errored/streaming columns when state is tracked
-          if (col?.streamState && col.streamState !== "completed") {
+          const col = Object.hasOwn(state.columns, section.modelId)
+            ? state.columns[section.modelId]
+            : undefined;
+          // Enforce merge soundness: cherry-picking is ONLY permitted from completed columns
+          if (!col || col.streamState !== "completed") {
             return state;
           }
           const existing = state.cherryPickedSections.findIndex(

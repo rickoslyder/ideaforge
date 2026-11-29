@@ -73,7 +73,9 @@ export async function extractUrlContent(
       );
 
       if (jinaResponse.ok) {
-        const content = await readBoundedResponseText(jinaResponse, maxBytes);
+        const content = await readBoundedResponseText(jinaResponse, maxBytes, {
+          signal: options.signal,
+        });
         return {
           success: true,
           content: content.trim(),
@@ -116,7 +118,9 @@ export async function extractUrlContent(
       };
     }
 
-    const html = await readBoundedResponseText(directResponse, maxBytes);
+    const html = await readBoundedResponseText(directResponse, maxBytes, {
+      signal: options.signal,
+    });
     const result = extractTextFromHtml(html);
 
     return {

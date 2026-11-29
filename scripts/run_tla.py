@@ -144,6 +144,48 @@ def parse_distinct_states(output: str) -> tuple[int | None, int | None]:
     return None, None
 
 
+def find_push_concurrent_else_line(spec_path: Path) -> int | None:
+    """Locate the exact line number of PushSucceeds' concurrent-edit ELSE branch."""
+    in_push_succeeds = False
+    for idx, line in enumerate(spec_path.read_text(encoding="utf-8").splitlines(), start=1):
+        if line.startswith("PushSucceeds =="):
+            in_push_succeeds = True
+            continue
+        if in_push_succeeds:
+            if line and not line[0].isspace() and not line.startswith("\\*"):
+                break
+            if 'ELSE /\\ queueStatus\' = "pending"' in line:
+                return idx
+    return None
+
+
+def parse_push_concurrent_branch_hits(spec_path: Path, output: str) -> int | None:
+    """
+    Verify OfflineSyncEngine's PushSucceeds concurrent-edit preservation ELSE branch
+    achieves > 0 coverage hits under `-coverage 1`.
+    """
+    target_line = find_push_concurrent_else_line(spec_path)
+    if target_line is None:
+        return None
+
+    in_push_succeeds = False
+    action_header_re = re.compile(r"^<([A-Za-z0-9_]+)\s+line\s+\d+.*?>:\s+\d+:\d+\s*$")
+    subline_re = re.compile(r"^line\s+(\d+),\s+col\s+\d+\s+to\s+line\s+\d+.*:\s+(\d+)\s*$")
+
+    for raw_line in output.splitlines():
+        stripped = raw_line.strip().lstrip("|").strip()
+        m_act = action_header_re.match(stripped)
+        if m_act:
+            in_push_succeeds = m_act.group(1) == "PushSucceeds"
+            continue
+        if not in_push_succeeds:
+            continue
+        m_sub = subline_re.match(stripped)
+        if m_sub and int(m_sub.group(1)) == target_line:
+            return int(m_sub.group(2))
+    return None
+
+
 def run_case(jar_path: Path, tla_dir: Path, case: ModelCheckCase) -> tuple[bool, str]:
     spec_path = tla_dir / case.spec
     cfg_path = tla_dir / case.cfg
@@ -163,14 +205,17 @@ def run_case(jar_path: Path, tla_dir: Path, case: ModelCheckCase) -> tuple[bool,
             "tlc2.TLC",
             "-workers",
             "auto",
-            "-deadlock",
             "-metadir",
             str(metadir),
             "-config",
             str(cfg_path),
         ]
         if case.expect_pass:
+            # Fixed models run WITHOUT -deadlock so any unintended deadlock fails!
             cmd.extend(["-coverage", "1"])
+        else:
+            # Buggy models focus on catching their exact safety invariant (rc=12)
+            cmd.append("-deadlock")
         cmd.append(str(spec_path))
 
         proc = subprocess.run(
@@ -191,13 +236,22 @@ def run_case(jar_path: Path, tla_dir: Path, case: ModelCheckCase) -> tuple[bool,
 
         if case.expect_pass:
             if proc.returncode != 0:
-                return False, f"FAIL {case.cfg}: expected rc=0, got rc={proc.returncode}\n{combined[-1200:]}"
+                return False, f"FAIL {case.cfg}: expected rc=0 (0 deadlocks/invariant errors), got rc={proc.returncode}\n{combined[-1200:]}"
             seen_actions, dead_actions = parse_coverage_actions(combined)
             if seen_actions == 0 or "The coverage statistics at" not in combined:
                 return False, f"FAIL {case.cfg}: missing TLC coverage report or 0 parsed actions"
             if dead_actions:
                 return False, f"FAIL {case.cfg}: dead actions detected under -coverage 1: {dead_actions}"
-            return True, f"PASS {case.cfg} (rc=0, {seen_actions} actions covered, 0 dead, {stats})"
+            extra = ""
+            if case.cfg == "OfflineSyncEngine_Fixed.cfg":
+                branch_hits = parse_push_concurrent_branch_hits(spec_path, combined)
+                if branch_hits is None or branch_hits == 0:
+                    return False, (
+                        f"FAIL {case.cfg}: PushSucceeds concurrent-edit ELSE branch has {branch_hits} coverage hits\n"
+                        f"{combined[-1600:]}"
+                    )
+                extra = f", PushSucceeds concurrent-edit branch hits={branch_hits}"
+            return True, f"PASS {case.cfg} (rc=0, 0 deadlocks, {seen_actions} actions covered, 0 dead{extra}, {stats})"
 
         # Expecting a specific invariant violation (rc=12)
         if proc.returncode != 12:

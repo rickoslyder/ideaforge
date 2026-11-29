@@ -32,6 +32,7 @@ export function CherryPickPanel({
     removeCherryPick,
     clearCherryPicks,
     reorderCherryPicks,
+    canCommitMerge,
   } = useComparison();
 
   // Parse all columns into sections
@@ -167,6 +168,8 @@ export function CherryPickPanel({
       {/* Merge preview */}
       <MergePreview
         sections={cherryPickedSections}
+        columns={columns}
+        canApply={canCommitMerge()}
         onApply={onApplyMerge}
       />
     </div>

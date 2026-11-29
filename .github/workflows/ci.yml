@@ -64,11 +64,27 @@ jobs:
       - name: Verify live state-table export matches Generated.lean
         run: node scripts/export_state_tables.mjs --check
 
-      - name: Install elan and pinned Lean 4.16.0 toolchain
+      - name: Cache elan toolchain and Lean build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.elan
+            formal/lean/.lake
+          key: ${{ runner.os }}-lean-elan-v4.2.4-${{ hashFiles('formal/lean/lean-toolchain', 'formal/lean/lakefile.lean', 'formal/lean/lake-manifest.json') }}
+          restore-keys: |
+            ${{ runner.os }}-lean-elan-v4.2.4-${{ hashFiles('formal/lean/lean-toolchain') }}-
+
+      - name: Install SHA256-verified elan v4.2.4 and pinned Lean toolchain
         run: |
-          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          if [ ! -x "$HOME/.elan/bin/lake" ]; then
+            TARBALL="${RUNNER_TEMP}/elan-v4.2.4-x86_64-unknown-linux-gnu.tar.gz"
+            curl -sSfL -o "${TARBALL}" "https://github.com/leanprover/elan/releases/download/v4.2.4/elan-x86_64-unknown-linux-gnu.tar.gz"
+            echo "42b94d4244e8353142c456ec0e4ca6528fd898a6c604d4059f494e706e431f63  ${TARBALL}" | sha256sum -c -
+            tar -xzf "${TARBALL}" -C "${RUNNER_TEMP}"
+            "${RUNNER_TEMP}/elan-init" -y --default-toolchain none
+            "${HOME}/.elan/bin/elan" toolchain install "$(cat formal/lean/lean-toolchain)"
+          fi
           echo "${HOME}/.elan/bin" >> "${GITHUB_PATH}"
-          "${HOME}/.elan/bin/elan" toolchain install "$(cat formal/lean/lean-toolchain)"
 
       - name: Build Lean proofs & run module-scoped AxiomAudit
         working-directory: formal/lean
@@ -90,12 +106,21 @@ jobs:
           distribution: "temurin"
           java-version: "17"
 
-      - name: Download and SHA256-verify pinned tla2tools v1.7.4
+      - name: Cache pinned tla2tools v1.7.4
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/share/tla
+          key: ${{ runner.os }}-tla-v1.7.4-936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
+
+      - name: Ensure SHA256-verified pinned tla2tools v1.7.4
         run: |
-          JAR_PATH="${RUNNER_TEMP}/tla2tools-v1.7.4.jar"
-          curl -sSfL -o "${JAR_PATH}" "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar"
+          mkdir -p "${HOME}/.local/share/tla"
+          JAR_PATH="${HOME}/.local/share/tla/tla2tools-v1.7.4.jar"
+          if [ ! -f "${JAR_PATH}" ]; then
+            curl -sSfL -o "${JAR_PATH}" "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar"
+          fi
           echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  ${JAR_PATH}" | sha256sum -c -
           echo "TLA2TOOLS_JAR=${JAR_PATH}" >> "${GITHUB_ENV}"
 
-      - name: Run TLC Fixed (0 dead actions) & Buggy invariant checks
+      - name: Run TLC Fixed (0 deadlocks, 0 dead actions) & Buggy invariant checks
         run: python3 scripts/run_tla.py

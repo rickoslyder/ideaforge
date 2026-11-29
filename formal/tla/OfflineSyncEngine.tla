@@ -17,6 +17,7 @@ VARIABLES
   syncedVal,            \* Last mutually synced revision watermark
   lastUnpushedLocalRev, \* 0 if local has no unpushed edit, else revision of unpushed local edit
   queueStatus,          \* "empty" | "pending" | "syncing" | "failed"
+  dirtyWhileSyncing,    \* TRUE when a concurrent LocalEdit occurred while queueStatus = "syncing"
   pushedRev,            \* Revision claimed by current push batch
   retryCount,           \* Consecutive failures for current queued item
   conflictOpen,         \* TRUE when pull detected divergence with unpushed local edit
@@ -24,8 +25,8 @@ VARIABLES
 
 vars == <<
   syncLocks, engineState, localVal, remoteVal, syncedVal,
-  lastUnpushedLocalRev, queueStatus, pushedRev, retryCount,
-  conflictOpen, remoteEntityCount
+  lastUnpushedLocalRev, queueStatus, dirtyWhileSyncing, pushedRev,
+  retryCount, conflictOpen, remoteEntityCount
 >>
 
 EngineStates == {"idle", "pushing", "pulling", "resolving"}
@@ -39,6 +40,7 @@ TypeOK ==
   /\ syncedVal \in 0..MaxRev
   /\ lastUnpushedLocalRev \in 0..MaxRev
   /\ queueStatus \in QueueStatuses
+  /\ dirtyWhileSyncing \in BOOLEAN
   /\ pushedRev \in 0..MaxRev
   /\ retryCount \in 0..(MaxRetries + 1)
   /\ conflictOpen \in BOOLEAN
@@ -52,18 +54,25 @@ Init ==
   /\ syncedVal = 0
   /\ lastUnpushedLocalRev = 0
   /\ queueStatus = "empty"
+  /\ dirtyWhileSyncing = FALSE
   /\ pushedRev = 0
   /\ retryCount = 0
   /\ conflictOpen = FALSE
   /\ remoteEntityCount = 0
 
-\* User performs a local edit (works offline or while a previous push is in flight)
+\* User performs a local edit (works offline or while a previous push is in flight).
+\* When queueStatus = "syncing", preserves "syncing" and marks dirtyWhileSyncing = TRUE
+\* so the in-flight push completes cleanly and re-queues the newer edit as "pending".
 LocalEdit ==
   /\ localVal < MaxRev
   /\ ~conflictOpen
   /\ localVal' = localVal + 1
   /\ lastUnpushedLocalRev' = localVal + 1
-  /\ queueStatus' = "pending"
+  /\ IF queueStatus = "syncing"
+       THEN /\ queueStatus' = "syncing"
+            /\ dirtyWhileSyncing' = TRUE
+       ELSE /\ queueStatus' = "pending"
+            /\ dirtyWhileSyncing' = FALSE
   /\ retryCount' = 0
   /\ UNCHANGED <<syncLocks, engineState, remoteVal, syncedVal, pushedRev, conflictOpen, remoteEntityCount>>
 
@@ -72,7 +81,7 @@ RemoteEdit ==
   /\ remoteVal < MaxRev
   /\ remoteVal' = remoteVal + 1
   /\ remoteEntityCount' = IF remoteEntityCount = 0 THEN 1 ELSE remoteEntityCount
-  /\ UNCHANGED <<syncLocks, engineState, localVal, syncedVal, lastUnpushedLocalRev, queueStatus, pushedRev, retryCount, conflictOpen>>
+  /\ UNCHANGED <<syncLocks, engineState, localVal, syncedVal, lastUnpushedLocalRev, queueStatus, dirtyWhileSyncing, pushedRev, retryCount, conflictOpen>>
 
 \* Start a push run: Fixed enforces single-flight syncLocks = 0; BugAllowOverlap omits the lock check
 StartPush ==
@@ -83,6 +92,7 @@ StartPush ==
   /\ syncLocks' = syncLocks + 1
   /\ engineState' = "pushing"
   /\ queueStatus' = "syncing"
+  /\ dirtyWhileSyncing' = FALSE
   /\ pushedRev' = localVal
   /\ UNCHANGED <<localVal, remoteVal, syncedVal, lastUnpushedLocalRev, retryCount, conflictOpen, remoteEntityCount>>
 
@@ -99,13 +109,14 @@ PushSucceeds ==
        IF remoteEntityCount = 0 THEN 1
        ELSE IF BugNonIdempotentPush /\ retryCount > 0 THEN 2
        ELSE remoteEntityCount
-  /\ IF pushedRev = localVal
+  /\ IF pushedRev = localVal /\ ~dirtyWhileSyncing
        THEN /\ queueStatus' = "empty"
             /\ lastUnpushedLocalRev' = 0
             /\ retryCount' = 0
        ELSE /\ queueStatus' = "pending"
             /\ lastUnpushedLocalRev' = lastUnpushedLocalRev
             /\ retryCount' = 0
+  /\ dirtyWhileSyncing' = FALSE
   /\ pushedRev' = 0
   /\ UNCHANGED <<localVal, conflictOpen>>
 
@@ -117,16 +128,40 @@ PushFails ==
   /\ retryCount <= MaxRetries
   /\ syncLocks' = syncLocks - 1
   /\ engineState' = IF syncLocks = 1 THEN "idle" ELSE "pushing"
-  /\ LET nextRetry == retryCount + 1
-     IN /\ retryCount' = nextRetry
-        /\ queueStatus' =
-             IF ~BugUnboundedRetry /\ nextRetry >= MaxRetries
-               THEN "failed"
-               ELSE "pending"
-        \* A server-side partial write before timeout can create the entity remotely even when client sees error
-        /\ remoteEntityCount' = IF remoteEntityCount = 0 THEN 1 ELSE remoteEntityCount
+  /\ IF dirtyWhileSyncing
+       THEN /\ retryCount' = 0
+            /\ queueStatus' = "pending"
+       ELSE LET nextRetry == retryCount + 1
+            IN /\ retryCount' = nextRetry
+               /\ queueStatus' =
+                    IF ~BugUnboundedRetry /\ nextRetry >= MaxRetries
+                      THEN "failed"
+                      ELSE "pending"
+  \* A server-side partial write before timeout can create the entity remotely even when client sees error
+  /\ remoteEntityCount' = IF remoteEntityCount = 0 THEN 1 ELSE remoteEntityCount
+  /\ dirtyWhileSyncing' = FALSE
   /\ pushedRev' = 0
   /\ UNCHANGED <<localVal, remoteVal, syncedVal, lastUnpushedLocalRev, conflictOpen>>
+
+\* Browser tab reloads or crashes while a push is in flight: persisted queue stays "syncing"
+ClientReloadInSyncing ==
+  /\ syncLocks = 1
+  /\ engineState = "pushing"
+  /\ queueStatus = "syncing"
+  /\ syncLocks' = 0
+  /\ engineState' = "idle"
+  /\ pushedRev' = 0
+  /\ dirtyWhileSyncing' = FALSE
+  /\ UNCHANGED <<localVal, remoteVal, syncedVal, lastUnpushedLocalRev, queueStatus, retryCount, conflictOpen, remoteEntityCount>>
+
+\* Startup recovery (recoverStuckSyncingItems): transitions orphaned "syncing" item back to "pending"
+RecoverStuckSyncing ==
+  /\ syncLocks = 0
+  /\ engineState = "idle"
+  /\ queueStatus = "syncing"
+  /\ queueStatus' = "pending"
+  /\ dirtyWhileSyncing' = FALSE
+  /\ UNCHANGED <<syncLocks, engineState, localVal, remoteVal, syncedVal, lastUnpushedLocalRev, pushedRev, retryCount, conflictOpen, remoteEntityCount>>
 
 \* Start a pull run: Fixed enforces single-flight syncLocks = 0; BugAllowOverlap omits the lock check
 StartPull ==
@@ -135,7 +170,7 @@ StartPull ==
   /\ remoteVal > syncedVal
   /\ syncLocks' = syncLocks + 1
   /\ engineState' = "pulling"
-  /\ UNCHANGED <<localVal, remoteVal, syncedVal, lastUnpushedLocalRev, queueStatus, pushedRev, retryCount, conflictOpen, remoteEntityCount>>
+  /\ UNCHANGED <<localVal, remoteVal, syncedVal, lastUnpushedLocalRev, queueStatus, dirtyWhileSyncing, pushedRev, retryCount, conflictOpen, remoteEntityCount>>
 
 \* Pull succeeds cleanly when there are no unpushed local edits
 FinishPullClean ==
@@ -146,7 +181,7 @@ FinishPullClean ==
   /\ engineState' = IF syncLocks = 1 THEN "idle" ELSE "pulling"
   /\ localVal' = remoteVal
   /\ syncedVal' = remoteVal
-  /\ UNCHANGED <<remoteVal, lastUnpushedLocalRev, queueStatus, pushedRev, retryCount, conflictOpen, remoteEntityCount>>
+  /\ UNCHANGED <<remoteVal, lastUnpushedLocalRev, queueStatus, dirtyWhileSyncing, pushedRev, retryCount, conflictOpen, remoteEntityCount>>
 
 \* Pull detects concurrent remote update alongside unpushed local edit
 FinishPullConflict ==
@@ -166,7 +201,7 @@ FinishPullConflict ==
             /\ localVal' = localVal
             /\ syncedVal' = syncedVal
             /\ conflictOpen' = TRUE
-  /\ UNCHANGED <<remoteVal, lastUnpushedLocalRev, queueStatus, pushedRev, retryCount, remoteEntityCount>>
+  /\ UNCHANGED <<remoteVal, lastUnpushedLocalRev, queueStatus, dirtyWhileSyncing, pushedRev, retryCount, remoteEntityCount>>
 
 \* User resolves conflict by keeping local version (re-queued for push)
 ResolveConflictLocal ==
@@ -175,6 +210,7 @@ ResolveConflictLocal ==
   /\ conflictOpen' = FALSE
   /\ engineState' = "idle"
   /\ queueStatus' = "pending"
+  /\ dirtyWhileSyncing' = FALSE
   /\ retryCount' = 0
   /\ syncedVal' = remoteVal
   /\ UNCHANGED <<syncLocks, localVal, remoteVal, lastUnpushedLocalRev, pushedRev, remoteEntityCount>>
@@ -189,6 +225,7 @@ ResolveConflictRemote ==
   /\ syncedVal' = remoteVal
   /\ lastUnpushedLocalRev' = 0
   /\ queueStatus' = "empty"
+  /\ dirtyWhileSyncing' = FALSE
   /\ retryCount' = 0
   /\ UNCHANGED <<syncLocks, remoteVal, pushedRev, remoteEntityCount>>
 
@@ -198,9 +235,21 @@ ClearQuarantinedItem ==
   /\ syncLocks = 0
   /\ ~conflictOpen
   /\ queueStatus' = "empty"
+  /\ dirtyWhileSyncing' = FALSE
   /\ lastUnpushedLocalRev' = 0
   /\ retryCount' = 0
   /\ UNCHANGED <<syncLocks, engineState, localVal, remoteVal, syncedVal, pushedRev, conflictOpen, remoteEntityCount>>
+
+\* Clean bounded-model quiescent terminal state (enabled ONLY when completely synced & idle)
+QuiescentIdle ==
+  /\ syncLocks = 0
+  /\ engineState = "idle"
+  /\ queueStatus = "empty"
+  /\ ~conflictOpen
+  /\ localVal = MaxRev
+  /\ remoteVal = MaxRev
+  /\ syncedVal = MaxRev
+  /\ UNCHANGED vars
 
 Next ==
   \/ LocalEdit
@@ -208,12 +257,15 @@ Next ==
   \/ StartPush
   \/ PushSucceeds
   \/ PushFails
+  \/ ClientReloadInSyncing
+  \/ RecoverStuckSyncing
   \/ StartPull
   \/ FinishPullClean
   \/ FinishPullConflict
   \/ ResolveConflictLocal
   \/ ResolveConflictRemote
   \/ ClearQuarantinedItem
+  \/ QuiescentIdle
 
 Spec == Init /\ [][Next]_vars
 

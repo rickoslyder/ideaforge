@@ -195,6 +195,12 @@ theorem outbound_default_blocks_ollama_port :
     outboundPortAllowed 11434 true = true := by
   decide
 
+theorem outbound_ollama_port_strictly_11434 :
+    outboundPortAllowed 80 true = false ∧
+    outboundPortAllowed 443 true = false ∧
+    outboundPortAllowed 11434 true = true := by
+  decide
+
 theorem security_and_archive_bounds_sound :
     outboundMaxRedirects ≥ 1 ∧
     outboundMaxRedirects ≤ 5 ∧

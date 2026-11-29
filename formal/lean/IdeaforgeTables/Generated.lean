@@ -256,7 +256,7 @@ def outboundSchemeAllowed (scheme : OutboundUrlScheme) (allowHttp : Bool) : Bool
 
 def outboundPortAllowed (port : Nat) (allowOllamaPort : Bool) : Bool :=
   if allowOllamaPort then
-    [11434, 443, 80].contains port
+    [11434].contains port
   else
     [443, 80].contains port
 

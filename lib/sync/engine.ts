@@ -2,6 +2,7 @@ import {
   claimPendingChanges,
   getPendingCount,
   reconcilePushResults,
+  recoverStuckSyncingItems,
   releaseClaimedChanges,
   type PushOutcomeItem,
 } from "./queue";
@@ -25,8 +26,11 @@ export class SyncEngine {
   private config: SyncEngineConfig;
   private intervalId: ReturnType<typeof setInterval> | null = null;
   private isRunning = false;
+  private stopped = false;
   private engineState: SyncEngineState = "idle";
   private inFlightSync: Promise<void> | null = null;
+  private startingOwnFlight = false;
+  private attachedExternalFlight: Promise<void> | null = null;
   private rerunRequested = false;
   private activeAbortController: AbortController | null = null;
 
@@ -38,20 +42,30 @@ export class SyncEngine {
     return this.engineState;
   }
 
-  private transitionState(next: SyncEngineState): void {
-    if (this.engineState === next) return;
-    if (canTransitionSyncEngine(this.engineState, next)) {
-      this.engineState = next;
-    } else {
-      // Recover safely via idle -> next if external state jumped
-      this.engineState = next;
+  /**
+   * Enforce canonical Layer-1 SYNC_ENGINE_TRANSITIONS graph.
+   * Rejects forbidden transitions (e.g. offline -> error or self-loops) without mutating state.
+   */
+  transitionState(next: SyncEngineState): boolean {
+    if (this.engineState === next) return false;
+    if (!canTransitionSyncEngine(this.engineState, next)) {
+      return false;
     }
+    this.engineState = next;
     this.config.onSyncStateChange(SYNC_ENGINE_TO_UI_STATE[this.engineState]);
+    return true;
   }
 
   start(): void {
     if (this.isRunning) return;
     this.isRunning = true;
+    this.stopped = false;
+
+    // Recover any items left stuck in "syncing" from a previous tab reload/crash
+    if (!getActiveSyncFlight()) {
+      recoverStuckSyncingItems();
+      this.config.onPendingCountChange(getPendingCount());
+    }
 
     // Initial sync
     void this.sync();
@@ -73,6 +87,7 @@ export class SyncEngine {
 
   stop(): void {
     this.isRunning = false;
+    this.stopped = true;
     this.rerunRequested = false;
 
     if (this.intervalId) {
@@ -109,28 +124,54 @@ export class SyncEngine {
     }
   };
 
+  private consumePendingRerun(): void {
+    if (!this.rerunRequested) return;
+    this.rerunRequested = false;
+    if (!this.stopped && canPush()) {
+      void this.sync();
+    }
+  }
+
   /**
    * Single-flight serialized sync execution shared with useSync.
-   * Overlapping calls wait on the active run and trigger at most one follow-up pass.
+   * Overlapping calls wait on the active run and trigger at most one follow-up pass,
+   * including when coalescing behind an external flight owned by useSync.
    */
   sync(): Promise<void> {
     const existingFlight = this.inFlightSync ?? getActiveSyncFlight();
     if (existingFlight) {
       this.rerunRequested = true;
+      if (
+        !this.inFlightSync &&
+        !this.startingOwnFlight &&
+        this.attachedExternalFlight !== existingFlight
+      ) {
+        this.attachedExternalFlight = existingFlight;
+        const onExternalSettled = () => {
+          if (this.attachedExternalFlight === existingFlight) {
+            this.attachedExternalFlight = null;
+          }
+          this.consumePendingRerun();
+        };
+        void existingFlight.then(onExternalSettled, onExternalSettled);
+      }
       return existingFlight;
     }
 
-    const run = runSharedSyncFlight(() => this.executeSingleFlight()).finally(() => {
-      if (this.inFlightSync === run) {
-        this.inFlightSync = null;
-      }
-      if (this.rerunRequested && this.isRunning && canPush()) {
-        this.rerunRequested = false;
-        void this.sync();
-      }
-    });
+    this.startingOwnFlight = true;
+    let run: Promise<void>;
+    try {
+      run = runSharedSyncFlight(() => this.executeSingleFlight()).finally(() => {
+        if (this.inFlightSync === run) {
+          this.inFlightSync = null;
+        }
+        this.consumePendingRerun();
+      });
+      this.inFlightSync = run;
+    } finally {
+      this.startingOwnFlight = false;
+    }
 
-    this.inFlightSync = run;
     return run;
   }
 
@@ -139,6 +180,9 @@ export class SyncEngine {
       this.transitionState("offline");
       return;
     }
+
+    // Exclusively holding single-flight lock: recover any orphaned "syncing" items from reloads
+    recoverStuckSyncingItems();
 
     const { changes, claimedRevisions } = claimPendingChanges();
     this.config.onPendingCountChange(getPendingCount());

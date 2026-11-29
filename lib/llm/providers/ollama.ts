@@ -48,7 +48,11 @@ export class OllamaProvider implements LLMClient {
       throw new Error(`Ollama API error (HTTP ${response.status})`);
     }
 
-    const data = await readBoundedResponseJson<OllamaChatResponse>(response);
+    const data = await readBoundedResponseJson<OllamaChatResponse>(
+      response,
+      undefined,
+      { signal: request.signal }
+    );
 
     return {
       content: data.message?.content || "",
@@ -93,11 +97,48 @@ export class OllamaProvider implements LLMClient {
     let buffer = "";
     let inputTokens: number | undefined;
     let outputTokens: number | undefined;
+    const ABORTED = Symbol("aborted");
+    let wakeOnAbort: (() => void) | null = null;
+    let pendingRead: Promise<ReadableStreamReadResult<Uint8Array>> | null = null;
+
+    const onAbort = () => {
+      void reader.cancel().catch(() => undefined);
+      const wake = wakeOnAbort;
+      wakeOnAbort = null;
+      wake?.();
+    };
+
+    if (request.signal) {
+      if (request.signal.aborted) {
+        await reader.cancel().catch(() => undefined);
+        reader.releaseLock();
+        return;
+      }
+      request.signal.addEventListener("abort", onAbort, { once: true });
+    }
 
     try {
       while (true) {
         if (request.signal?.aborted) break;
-        const { done, value } = await reader.read();
+        pendingRead = reader.read();
+        const readResult = request.signal
+          ? await Promise.race([
+              pendingRead,
+              new Promise<typeof ABORTED>((resolve) => {
+                wakeOnAbort = () => resolve(ABORTED);
+              }),
+            ])
+          : await pendingRead;
+        wakeOnAbort = null;
+
+        if (readResult === ABORTED) {
+          void pendingRead.catch(() => undefined);
+          pendingRead = null;
+          break;
+        }
+        pendingRead = null;
+
+        const { done, value } = readResult;
         if (done) break;
 
         buffer += decoder.decode(value, { stream: true });
@@ -134,8 +175,17 @@ export class OllamaProvider implements LLMClient {
         }
       }
     } finally {
+      wakeOnAbort = null;
+      void pendingRead?.catch(() => undefined);
+      if (request.signal) {
+        request.signal.removeEventListener("abort", onAbort);
+      }
       await reader.cancel().catch(() => undefined);
-      reader.releaseLock();
+      try {
+        reader.releaseLock();
+      } catch {
+        // Ignore
+      }
     }
   }
 }

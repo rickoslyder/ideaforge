@@ -1,4 +1,5 @@
 import { describe, it, expect } from "vitest";
+import fs from "node:fs";
 import path from "node:path";
 import {
   scanTypeScriptSource,
@@ -6,6 +7,8 @@ import {
   scanHardcodedHomePaths,
   lexLeanIdentifiers,
   runAllRatchets,
+  EXPECTED_ELAN_SHA256,
+  EXPECTED_TLA_SHA256,
 } from "@/scripts/check_architecture_ratchets.mjs";
 
 describe("Architecture Ratchets: TypeScript AST Scanner", () => {
@@ -59,6 +62,78 @@ describe("Architecture Ratchets: TypeScript AST Scanner", () => {
 
     // Client hooks calling internal relative fetch are permitted when checkRawFetch is false
     expect(scanTypeScriptSource(rawFetchServer, "hooks/use-foo.ts")).toHaveLength(0);
+  });
+
+  it("catches all obfuscated TS AST ratchet bypasses (parenthesized, comma, template-literal, aliases, constructor, spread HTML, middleware.ts)", () => {
+    const serverFetchBypasses = [
+      'export async function a() { return (globalThis).fetch("https://x"); }',
+      'export async function b() { return global.fetch("https://x"); }',
+      'export async function c() { return (0, fetch)("https://x"); }',
+      'export async function d() { return globalThis[`fetch`]("https://x"); }',
+      'export async function e() { const f = fetch; return f("https://x"); }',
+      'export async function g() { const { fetch: f } = globalThis; return f("https://x"); }',
+    ];
+    for (const sample of serverFetchBypasses) {
+      const vApp = scanTypeScriptSource(sample, "app/api/x/route.ts").filter(
+        (v) => v.rule === "no-raw-server-fetch"
+      );
+      expect(vApp.length, `app/api bypass: ${sample}`).toBeGreaterThanOrEqual(1);
+
+      const vMw = scanTypeScriptSource(sample, "middleware.ts").filter(
+        (v) => v.rule === "no-raw-server-fetch"
+      );
+      expect(vMw.length, `middleware.ts bypass: ${sample}`).toBeGreaterThanOrEqual(1);
+    }
+
+    const evalBypasses = [
+      'export const a = () => (0, eval)("1");',
+      'export const b = () => (eval)("1");',
+      'export const c = () => window[`eval`]("1");',
+      'export const d = () => { const e = eval; return e("1"); };',
+      'export const e = () => { const { eval: ev } = globalThis; return ev("1"); };',
+    ];
+    for (const sample of evalBypasses) {
+      expect(
+        scanTypeScriptSource(sample, "lib/x.ts").filter((v) => v.rule === "no-eval").length,
+        `eval bypass: ${sample}`
+      ).toBeGreaterThanOrEqual(1);
+    }
+
+    const fnCtorBypasses = [
+      'export const a = () => { const F = Function; return new F("return 1")(); };',
+      'export const b = () => (() => {}).constructor("return 1")();',
+      'export const c = () => (() => {})[`constructor`]("return 1")();',
+      'export const d = () => (0, Function)("return 1")();',
+      'export const e = () => { const { Function: F } = global; return F("return 1")(); };',
+    ];
+    for (const sample of fnCtorBypasses) {
+      expect(
+        scanTypeScriptSource(sample, "lib/x.ts").filter((v) => v.rule === "no-function-ctor").length,
+        `Function ctor bypass: ${sample}`
+      ).toBeGreaterThanOrEqual(1);
+    }
+
+    const htmlSinkBypasses = [
+      'export const a = (x: string) => ({ "dangerouslySetInnerHTML": { __html: x } });',
+      'export const b = (x: string) => ({ ["dangerouslySetInnerHTML"]: { __html: x } });',
+      'export const c = (x: string) => ({ [`dangerouslySetInnerHTML`]: { __html: x } });',
+      'export const d = (dangerouslySetInnerHTML: { __html: string }) => ({ dangerouslySetInnerHTML });',
+    ];
+    for (const sample of htmlSinkBypasses) {
+      expect(
+        scanTypeScriptSource(sample, "components/x.tsx").filter(
+          (v) => v.rule === "no-dangerous-html"
+        ).length,
+        `dangerouslySetInnerHTML bypass: ${sample}`
+      ).toBeGreaterThanOrEqual(1);
+    }
+
+    const innerHtmlTemplate = 'export const setIt = (el: HTMLElement, x: string) => { el[`innerHTML`] = x; };';
+    expect(
+      scanTypeScriptSource(innerHtmlTemplate, "components/x.tsx").filter(
+        (v) => v.rule === "no-inner-html"
+      )
+    ).toHaveLength(1);
   });
 });
 
@@ -150,6 +225,60 @@ describe("Architecture Ratchets: Full Lean 4 Lexer", () => {
     const toks = lexLeanIdentifiers("def x' := 1\ndef y' := x'").map((t) => t.text);
     expect(toks).toContain("x'");
     expect(toks).toContain("y'");
+  });
+
+  it("catches Lean 4 surrogate-pair char literals, comments between s! and string, and opaque declarations", () => {
+    // Non-BMP surrogate-pair char literal followed by quote char literal must NOT swallow trailing sorry/example!
+    const surrogateBypass = `def p := ('😀','"')\nexample : False := by sorry`;
+    const vSurrogate = scanLeanSource(surrogateBypass, "formal/lean/Surrogate.lean");
+    expect(vSurrogate.some((v) => v.message.includes("example"))).toBe(true);
+    expect(vSurrogate.some((v) => v.message.includes("sorry"))).toBe(true);
+
+    // Safe non-BMP char literal without banned tokens produces 0 violations
+    expect(scanLeanSource(`def okEmoji := ('😀', '"')`, "formal/lean/EmojiOk.lean")).toHaveLength(0);
+
+    // Block comment and line comment between s! and opening quote must still lex interpolation
+    const blockCommentInterp = `def a := s! /- comment -/ "{(by sorry : Nat)}"`;
+    expect(scanLeanSource(blockCommentInterp, "formal/lean/BlockInterp.lean").length).toBeGreaterThanOrEqual(1);
+
+    const lineCommentInterp = `def b := s! -- comment\n "{(by sorry : Nat)}"`;
+    expect(scanLeanSource(lineCommentInterp, "formal/lean/LineInterp.lean").length).toBeGreaterThanOrEqual(1);
+
+    // Nested block comment between prefix! and opening quote
+    const nestedCommentInterp = `def c := m! /- outer /- inner -/ -/ "{admit}"`;
+    expect(scanLeanSource(nestedCommentInterp, "formal/lean/NestedInterp.lean").length).toBeGreaterThanOrEqual(1);
+
+    // Banned opaque keyword
+    const opaqueDecl = `opaque sneaky : Nat := 42`;
+    const vOpaque = scanLeanSource(opaqueDecl, "formal/lean/Opaque.lean");
+    expect(vOpaque.some((v) => v.message.includes("opaque"))).toBe(true);
+  });
+});
+
+describe("Architecture Ratchets: Formal Audit & CI Pinning Integrity", () => {
+  it("verifies AxiomAudit covers inductInfo/ctorInfo/recInfo/quotInfo and CI caches pinned elan v4.2.4 + TLA+ v1.7.4", () => {
+    const repoRoot = path.resolve(process.cwd());
+    const axiomAudit = fs.readFileSync(
+      path.join(repoRoot, "formal", "lean", "AxiomAudit.lean"),
+      "utf8"
+    );
+    expect(axiomAudit).toContain(".inductInfo");
+    expect(axiomAudit).toContain(".ctorInfo");
+    expect(axiomAudit).toContain(".recInfo");
+    expect(axiomAudit).toContain(".quotInfo");
+
+    const ciYml = fs.readFileSync(
+      path.join(repoRoot, ".github", "workflows", "ci.yml"),
+      "utf8"
+    );
+    expect(ciYml).toContain("actions/cache@v4");
+    expect(ciYml).toContain("~/.elan");
+    expect(ciYml).toContain("~/.local/share/tla");
+    expect(ciYml).toContain('[ ! -x "$HOME/.elan/bin/lake" ]');
+    expect(ciYml).toContain("v4.2.4");
+    expect(ciYml).toContain(EXPECTED_ELAN_SHA256);
+    expect(ciYml).toContain("v1.7.4");
+    expect(ciYml).toContain(EXPECTED_TLA_SHA256);
   });
 });
 

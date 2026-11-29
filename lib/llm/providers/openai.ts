@@ -51,7 +51,11 @@ export class OpenAIProvider implements LLMClient {
       throw new Error(`OpenAI API error (HTTP ${response.status})`);
     }
 
-    const data = await readBoundedResponseJson<OpenAIChatCompletionResponse>(response);
+    const data = await readBoundedResponseJson<OpenAIChatCompletionResponse>(
+      response,
+      undefined,
+      { signal: request.signal }
+    );
     const choice = data.choices?.[0];
 
     return {
@@ -94,7 +98,7 @@ export class OpenAIProvider implements LLMClient {
     let inputTokens: number | undefined;
     let outputTokens: number | undefined;
 
-    for await (const data of parseSSEStream(reader)) {
+    for await (const data of parseSSEStream(reader, request.signal)) {
       if (request.signal?.aborted) break;
       try {
         const parsed = JSON.parse(data);

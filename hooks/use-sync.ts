@@ -7,10 +7,19 @@ import {
   clearQueue,
   getPendingCount,
   reconcilePushResults,
+  recoverStuckSyncingItems,
   releaseClaimedChanges,
   type PushOutcomeItem,
 } from "@/lib/sync/queue";
 import { canPush, getActiveSyncFlight, runSharedSyncFlight } from "@/lib/sync/network";
+import {
+  applyPulledEntitiesToLocalDb,
+  buildLocalPullPayload,
+  type LocalSyncTables,
+} from "@/lib/sync/local-bridge";
+import { getDb } from "@/lib/local-db/client";
+import type { LocalProject, LocalMessage } from "@/lib/local-db/schema";
+import type { Project, Message } from "@/lib/db/types";
 import { SYNC_ENGINE_TO_UI_STATE } from "@/lib/state/sync-machine";
 
 export function useSync() {
@@ -51,6 +60,7 @@ export function useSync() {
       setSyncState(SYNC_ENGINE_TO_UI_STATE.pushing);
       setError(null);
 
+      recoverStuckSyncingItems();
       const { changes, claimedRevisions } = claimPendingChanges();
       if (changes.length === 0) {
         setSyncState(SYNC_ENGINE_TO_UI_STATE.idle);
@@ -122,13 +132,29 @@ export function useSync() {
         abortControllerRef.current = controller;
 
         try {
+          let localDb: LocalSyncTables | null = null;
+          let localProjects: LocalProject[] = [];
+          let localMessages: LocalMessage[] = [];
+
+          try {
+            localDb = getDb();
+            [localProjects, localMessages] = await Promise.all([
+              localDb.projects.toArray(),
+              localDb.messages.toArray(),
+            ]);
+          } catch {
+            localDb = null;
+          }
+
+          const localData = buildLocalPullPayload(localProjects, localMessages);
+
           const response = await fetch("/api/sync/pull", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
               lastSyncedAt: fullSync ? null : lastSyncedAt,
               fullSync,
-              localData: { projects: {}, messages: {} },
+              localData,
             }),
             signal: controller.signal,
           });
@@ -137,7 +163,26 @@ export function useSync() {
             throw new Error(`Pull failed: ${response.statusText || response.status}`);
           }
 
-          const result = await response.json();
+          const result = (await response.json()) as {
+            projects?: Project[];
+            messages?: Message[];
+            conflicts?: Parameters<typeof addConflict>[0][];
+            lastSyncedAt?: string;
+          };
+
+          if (localDb) {
+            const pulledProjects = Array.isArray(result.projects) ? result.projects : [];
+            const pulledMessages = Array.isArray(result.messages) ? result.messages : [];
+            if (pulledProjects.length > 0 || pulledMessages.length > 0) {
+              await applyPulledEntitiesToLocalDb(
+                localDb,
+                localProjects,
+                localMessages,
+                pulledProjects,
+                pulledMessages
+              );
+            }
+          }
 
           for (const conflict of result.conflicts || []) {
             addConflict(conflict);
@@ -147,7 +192,7 @@ export function useSync() {
             setLastSyncedAt(result.lastSyncedAt);
           }
           setSyncState(
-            result.conflicts?.length > 0
+            (result.conflicts?.length ?? 0) > 0
               ? SYNC_ENGINE_TO_UI_STATE.resolving
               : SYNC_ENGINE_TO_UI_STATE.idle
           );

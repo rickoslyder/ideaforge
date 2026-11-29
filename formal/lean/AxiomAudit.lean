@@ -3,10 +3,11 @@ import IdeaforgeTables
 
 open Lean
 
--- Metaprogram auditing EVERY .thmInfo, .defnInfo, .opaqueInfo, and .axiomInfo
--- declaration belonging to any `IdeaforgeTables*` module via `env.getModuleIdxFor?`
--- (immune to namespace-escape tricks) to ensure ZERO non-standard axioms
--- (no `sorryAx`, `Lean.ofReduceBool`, `Lean.trustCompiler`, custom axioms, or opaque decls).
+-- Metaprogram auditing EVERY .thmInfo, .defnInfo, .opaqueInfo, .axiomInfo,
+-- .inductInfo, .ctorInfo, .recInfo, and .quotInfo declaration belonging to any
+-- `IdeaforgeTables*` module via `env.getModuleIdxFor?` (immune to namespace-escape tricks)
+-- to ensure ZERO non-standard axioms (no `sorryAx`, `Lean.ofReduceBool`,
+-- `Lean.trustCompiler`, custom axioms, or opaque decls).
 
 private def allowedAxioms : List Name :=
   [``propext, ``Quot.sound, ``Classical.choice]
@@ -49,6 +50,7 @@ private def isCompilerAuxDecl (n : Name) : Bool :=
   let mut auditedTheorems : Nat := 0
   let mut namedBehavioralTheorems : Nat := 0
   let mut auditedDefs : Nat := 0
+  let mut auditedInductives : Nat := 0
   let mut customAxioms : List Name := []
   let mut opaqueDecls : List Name := []
   let mut violations : List String := []
@@ -86,7 +88,13 @@ private def isCompilerAuxDecl (n : Name) : Bool :=
       for ax in axioms do
         if !allowedAxioms.contains ax then
           violations := s!"Definition {name} depends on forbidden axiom {ax}" :: violations
-    | _ => pure ()
+    | .inductInfo _ | .ctorInfo _ | .recInfo _ | .quotInfo _ =>
+      auditedDecls := auditedDecls + 1
+      auditedInductives := auditedInductives + 1
+      let axioms ← Lean.collectAxioms name
+      for ax in axioms do
+        if !allowedAxioms.contains ax then
+          violations := s!"Inductive/type declaration {name} depends on forbidden axiom {ax}" :: violations
 
   if namedBehavioralTheorems < 25 then
     throwError s!"AxiomAudit failed: expected at least 25 named theorems in IdeaforgeTables.Theorems, found {namedBehavioralTheorems}"
@@ -94,4 +102,4 @@ private def isCompilerAuxDecl (n : Name) : Bool :=
   if !violations.isEmpty then
     throwError s!"AxiomAudit FAILED with {violations.length} violation(s):\n{String.intercalate "\n" violations}"
 
-  IO.println s!"AxiomAudit PASSED: audited {auditedDecls} module declarations across {targetModIdxs.length} modules ({auditedTheorems} theorems, {namedBehavioralTheorems} named Theorems.lean theorems, {auditedDefs} defs), 0 custom axioms, 0 opaque decls, 0 forbidden axioms."
+  IO.println s!"AxiomAudit PASSED: audited {auditedDecls} module declarations across {targetModIdxs.length} modules ({auditedTheorems} theorems, {namedBehavioralTheorems} named Theorems.lean theorems, {auditedDefs} defs, {auditedInductives} induct/ctor/rec decls), 0 custom axioms, 0 opaque decls, 0 forbidden axioms."

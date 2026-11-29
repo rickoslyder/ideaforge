@@ -1,5 +1,6 @@
 import { clerkMiddleware, createRouteMatcher } from "@clerk/nextjs/server";
 import { NextResponse } from "next/server";
+import { resolveAllowedCaptureOrigin } from "@/lib/primitives/url-safety";
 
 const isPublicRoute = createRouteMatcher([
   "/",
@@ -12,22 +13,39 @@ const isPublicRoute = createRouteMatcher([
 ]);
 
 const isApiRoute = createRouteMatcher(["/api(.*)"]);
+const isCaptureRoute = createRouteMatcher(["/api/capture"]);
 
 const enableClerkDebug =
-  process.env.NODE_ENV !== "production" &&
+  process.env.NODE_ENV === "development" &&
   process.env.CLERK_MIDDLEWARE_DEBUG === "true";
 
 export default clerkMiddleware(
   async (auth, req) => {
-    // Handle CORS preflight requests for Quick Capture API route
-    if (req.method === "OPTIONS" && isApiRoute(req)) {
+    // Handle CORS preflight strictly for Quick Capture (/api/capture) with explicit/same-origin allowlist
+    if (req.method === "OPTIONS" && isCaptureRoute(req)) {
+      const allowedOrigin = resolveAllowedCaptureOrigin(
+        req.headers.get("origin"),
+        req.nextUrl.origin,
+        process.env.CAPTURE_ALLOWED_ORIGINS,
+        process.env.NEXT_PUBLIC_APP_URL
+      );
+      if (!allowedOrigin) {
+        return new NextResponse(null, {
+          status: 403,
+          headers: {
+            Vary: "Origin",
+          },
+        });
+      }
+
       return new NextResponse(null, {
         status: 204,
         headers: {
-          "Access-Control-Allow-Origin": "*",
-          "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+          "Access-Control-Allow-Origin": allowedOrigin,
+          "Access-Control-Allow-Methods": "POST, OPTIONS",
           "Access-Control-Allow-Headers": "Content-Type, Authorization",
           "Access-Control-Max-Age": "86400",
+          Vary: "Origin",
         },
       });
     }
