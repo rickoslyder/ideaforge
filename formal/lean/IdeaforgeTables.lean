@@ -1,0 +1,2 @@
+import IdeaforgeTables.Generated
+import IdeaforgeTables.Theorems
