@@ -1,4 +1,5 @@
 import type { StreamChunk } from "./types";
+import { redactSecrets } from "@/lib/primitives/url-safety";
 
 // Server-Sent Events (SSE) parser for streaming responses
 // Used internally by providers to parse raw SSE data
@@ -10,16 +11,29 @@ export function parseSSEStream(
   return (async function* () {
     let buffer = "";
 
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
 
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split("\n");
-      buffer = lines.pop() || "";
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop() || "";
 
-      for (const line of lines) {
-        const trimmed = line.trim();
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (trimmed.startsWith("data: ")) {
+            const data = trimmed.slice(6);
+            if (data && data !== "[DONE]") {
+              yield data;
+            }
+          }
+        }
+      }
+
+      // Process remaining buffer
+      if (buffer.trim()) {
+        const trimmed = buffer.trim();
         if (trimmed.startsWith("data: ")) {
           const data = trimmed.slice(6);
           if (data && data !== "[DONE]") {
@@ -27,17 +41,9 @@ export function parseSSEStream(
           }
         }
       }
-    }
-
-    // Process remaining buffer
-    if (buffer.trim()) {
-      const trimmed = buffer.trim();
-      if (trimmed.startsWith("data: ")) {
-        const data = trimmed.slice(6);
-        if (data && data !== "[DONE]") {
-          yield data;
-        }
-      }
+    } finally {
+      await reader.cancel().catch(() => undefined);
+      reader.releaseLock();
     }
   })();
 }
@@ -52,16 +58,33 @@ export function parseSSEStreamChunks(
   return (async function* () {
     let buffer = "";
 
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
 
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split("\n");
-      buffer = lines.pop() || "";
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop() || "";
 
-      for (const line of lines) {
-        const trimmed = line.trim();
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (trimmed.startsWith("data: ")) {
+            const data = trimmed.slice(6);
+            if (data && data !== "[DONE]") {
+              try {
+                yield JSON.parse(data) as StreamChunk;
+              } catch {
+                yield { type: "content", content: data };
+              }
+            }
+          }
+        }
+      }
+
+      // Process remaining buffer
+      if (buffer.trim()) {
+        const trimmed = buffer.trim();
         if (trimmed.startsWith("data: ")) {
           const data = trimmed.slice(6);
           if (data && data !== "[DONE]") {
@@ -73,52 +96,76 @@ export function parseSSEStreamChunks(
           }
         }
       }
-    }
-
-    // Process remaining buffer
-    if (buffer.trim()) {
-      const trimmed = buffer.trim();
-      if (trimmed.startsWith("data: ")) {
-        const data = trimmed.slice(6);
-        if (data && data !== "[DONE]") {
-          try {
-            yield JSON.parse(data) as StreamChunk;
-          } catch {
-            yield { type: "content", content: data };
-          }
-        }
-      }
+    } finally {
+      await reader.cancel().catch(() => undefined);
+      reader.releaseLock();
     }
   })();
 }
 
-// Create a ReadableStream from an async generator
+// Create a ReadableStream from an async generator with cancel + abort cleanup
 export function streamToReadable(
-  generator: AsyncGenerator<StreamChunk>
-): ReadableStream {
-  let pullCount = 0;
-  return new ReadableStream({
+  generator: AsyncGenerator<StreamChunk>,
+  signal?: AbortSignal
+): ReadableStream<Uint8Array> {
+  const encoder = new TextEncoder();
+  let closed = false;
+
+  const closeGenerator = async () => {
+    if (closed) return;
+    closed = true;
+    try {
+      await generator.return?.(undefined);
+    } catch {
+      // Ignore generator close errors
+    }
+  };
+
+  return new ReadableStream<Uint8Array>({
     async pull(controller) {
-      pullCount++;
-      if (pullCount === 1) {
-        console.log("[streamToReadable] First pull - starting generator consumption");
+      if (closed || signal?.aborted) {
+        await closeGenerator();
+        try {
+          controller.close();
+        } catch {
+          // Stream may already be closed
+        }
+        return;
       }
+
       try {
         const { value, done } = await generator.next();
-        if (done) {
-          console.log("[streamToReadable] Generator done, closing stream");
+        if (done || closed) {
+          closed = true;
           controller.close();
         } else {
           const data = JSON.stringify(value);
-          controller.enqueue(new TextEncoder().encode(`data: ${data}\n\n`));
+          controller.enqueue(encoder.encode(`data: ${data}\n\n`));
         }
       } catch (error) {
-        console.error("[streamToReadable] Error in generator:", error);
-        // Send error through stream
-        const errorChunk = JSON.stringify({ type: "error", error: String(error) });
-        controller.enqueue(new TextEncoder().encode(`data: ${errorChunk}\n\n`));
+        await closeGenerator();
+        if (signal?.aborted) {
+          try {
+            controller.close();
+          } catch {
+            // Ignore
+          }
+          return;
+        }
+        const safeMessage =
+          error instanceof Error
+            ? redactSecrets(error.message)
+            : "Stream generation failed";
+        const errorChunk = JSON.stringify({
+          type: "error",
+          error: safeMessage,
+        });
+        controller.enqueue(encoder.encode(`data: ${errorChunk}\n\n`));
         controller.close();
       }
+    },
+    async cancel() {
+      await closeGenerator();
     },
   });
 }
@@ -133,27 +180,32 @@ export async function* parseStreamResponse(
   const decoder = new TextDecoder();
   let buffer = "";
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
 
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split("\n\n");
-    buffer = lines.pop() || "";
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n\n");
+      buffer = lines.pop() || "";
 
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (trimmed.startsWith("data: ")) {
-        const data = trimmed.slice(6);
-        if (data && data !== "[DONE]") {
-          try {
-            yield JSON.parse(data) as StreamChunk;
-          } catch {
-            // Skip invalid JSON
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (trimmed.startsWith("data: ")) {
+          const data = trimmed.slice(6);
+          if (data && data !== "[DONE]") {
+            try {
+              yield JSON.parse(data) as StreamChunk;
+            } catch {
+              // Skip invalid JSON
+            }
           }
         }
       }
     }
+  } finally {
+    await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
   }
 }
 

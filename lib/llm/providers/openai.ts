@@ -1,5 +1,22 @@
 import type { LLMClient, ChatRequest, ChatResponse, StreamChunk, ProviderConfig } from "../types";
 import { parseSSEStream } from "../streaming";
+import { OUTBOUND_FETCH_LIMITS } from "@/lib/state/security-policy";
+import {
+  readBoundedResponseJson,
+  safeFetch,
+} from "@/lib/primitives/http-safe";
+
+interface OpenAIChatCompletionResponse {
+  model: string;
+  choices: Array<{
+    message?: { content?: string };
+    finish_reason?: string;
+  }>;
+  usage?: {
+    prompt_tokens?: number;
+    completion_tokens?: number;
+  };
+}
 
 export class OpenAIProvider implements LLMClient {
   private apiKey: string;
@@ -7,11 +24,11 @@ export class OpenAIProvider implements LLMClient {
 
   constructor(config: ProviderConfig) {
     this.apiKey = config.apiKey;
-    this.baseUrl = config.baseUrl || "https://api.openai.com/v1";
+    this.baseUrl = (config.baseUrl || "https://api.openai.com/v1").replace(/\/+$/, "");
   }
 
   async chat(request: ChatRequest): Promise<ChatResponse> {
-    const response = await fetch(`${this.baseUrl}/chat/completions`, {
+    const response = await safeFetch(`${this.baseUrl}/chat/completions`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -24,33 +41,30 @@ export class OpenAIProvider implements LLMClient {
         max_completion_tokens: request.maxTokens,
         stream: false,
       }),
+      timeoutMs: OUTBOUND_FETCH_LIMITS.llmTimeoutMs,
+      maxRedirects: 0,
+      signal: request.signal,
     });
 
     if (!response.ok) {
-      const error = await response.text();
-      throw new Error(`OpenAI API error: ${error}`);
+      await response.body?.cancel().catch(() => undefined);
+      throw new Error(`OpenAI API error (HTTP ${response.status})`);
     }
 
-    const data = await response.json();
-    const choice = data.choices[0];
+    const data = await readBoundedResponseJson<OpenAIChatCompletionResponse>(response);
+    const choice = data.choices?.[0];
 
     return {
-      content: choice.message.content,
+      content: choice?.message?.content || "",
       model: data.model,
       inputTokens: data.usage?.prompt_tokens,
       outputTokens: data.usage?.completion_tokens,
-      finishReason: choice.finish_reason,
+      finishReason: choice?.finish_reason,
     };
   }
 
   async *streamChat(request: ChatRequest): AsyncGenerator<StreamChunk> {
-    console.log("[OpenAI Provider] streamChat called", {
-      model: request.model,
-      messageCount: request.messages.length,
-      baseUrl: this.baseUrl,
-    });
-
-    const response = await fetch(`${this.baseUrl}/chat/completions`, {
+    const response = await safeFetch(`${this.baseUrl}/chat/completions`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -64,18 +78,14 @@ export class OpenAIProvider implements LLMClient {
         stream: true,
         stream_options: { include_usage: true },
       }),
-    });
-
-    console.log("[OpenAI Provider] Fetch response:", {
-      status: response.status,
-      statusText: response.statusText,
-      ok: response.ok,
+      timeoutMs: OUTBOUND_FETCH_LIMITS.llmTimeoutMs,
+      maxRedirects: 0,
+      signal: request.signal,
     });
 
     if (!response.ok) {
-      const error = await response.text();
-      console.error("[OpenAI Provider] API error:", { status: response.status, error });
-      throw new Error(`OpenAI API error (${response.status}): ${error}`);
+      await response.body?.cancel().catch(() => undefined);
+      throw new Error(`OpenAI API error (HTTP ${response.status})`);
     }
 
     const reader = response.body?.getReader();
@@ -85,10 +95,10 @@ export class OpenAIProvider implements LLMClient {
     let outputTokens: number | undefined;
 
     for await (const data of parseSSEStream(reader)) {
+      if (request.signal?.aborted) break;
       try {
         const parsed = JSON.parse(data);
 
-        // Handle usage info at the end of stream
         if (parsed.usage) {
           inputTokens = parsed.usage.prompt_tokens;
           outputTokens = parsed.usage.completion_tokens;

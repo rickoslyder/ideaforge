@@ -81,7 +81,7 @@ export function ExportDialog({ project, trigger }: ExportDialogProps) {
         <DialogHeader>
           <DialogTitle>Export Project</DialogTitle>
           <DialogDescription>
-            Choose export format and options for "{project.name}"
+            Choose export format and options for &ldquo;{project.name}&rdquo;
           </DialogDescription>
         </DialogHeader>
 

@@ -1,4 +1,21 @@
 import type { LLMClient, ChatRequest, ChatResponse, StreamChunk, ProviderConfig } from "../types";
+import { parseSSEStream } from "../streaming";
+import { OUTBOUND_FETCH_LIMITS } from "@/lib/state/security-policy";
+import {
+  readBoundedResponseJson,
+  safeFetch,
+} from "@/lib/primitives/http-safe";
+
+interface GoogleGenerateResponse {
+  candidates?: Array<{
+    content?: { parts?: Array<{ text?: string }> };
+    finishReason?: string;
+  }>;
+  usageMetadata?: {
+    promptTokenCount?: number;
+    candidatesTokenCount?: number;
+  };
+}
 
 export class GoogleProvider implements LLMClient {
   private apiKey: string;
@@ -6,11 +23,12 @@ export class GoogleProvider implements LLMClient {
 
   constructor(config: ProviderConfig) {
     this.apiKey = config.apiKey;
-    this.baseUrl = config.baseUrl || "https://generativelanguage.googleapis.com/v1beta";
+    this.baseUrl = (
+      config.baseUrl || "https://generativelanguage.googleapis.com/v1beta"
+    ).replace(/\/+$/, "");
   }
 
   async chat(request: ChatRequest): Promise<ChatResponse> {
-    // Convert messages to Gemini format
     const systemInstruction = request.messages.find((m) => m.role === "system");
     const contents = request.messages
       .filter((m) => m.role !== "system")
@@ -19,12 +37,14 @@ export class GoogleProvider implements LLMClient {
         parts: [{ text: m.content }],
       }));
 
-    const response = await fetch(
-      `${this.baseUrl}/models/${request.model}:generateContent?key=${this.apiKey}`,
+    const encodedModel = encodeURIComponent(request.model);
+    const response = await safeFetch(
+      `${this.baseUrl}/models/${encodedModel}:generateContent`,
       {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
+          "x-goog-api-key": this.apiKey,
         },
         body: JSON.stringify({
           contents,
@@ -36,15 +56,18 @@ export class GoogleProvider implements LLMClient {
             maxOutputTokens: request.maxTokens,
           },
         }),
+        timeoutMs: OUTBOUND_FETCH_LIMITS.llmTimeoutMs,
+        maxRedirects: 0,
+        signal: request.signal,
       }
     );
 
     if (!response.ok) {
-      const error = await response.text();
-      throw new Error(`Google API error: ${error}`);
+      await response.body?.cancel().catch(() => undefined);
+      throw new Error(`Google API error (HTTP ${response.status})`);
     }
 
-    const data = await response.json();
+    const data = await readBoundedResponseJson<GoogleGenerateResponse>(response);
     const candidate = data.candidates?.[0];
 
     return {
@@ -65,12 +88,14 @@ export class GoogleProvider implements LLMClient {
         parts: [{ text: m.content }],
       }));
 
-    const response = await fetch(
-      `${this.baseUrl}/models/${request.model}:streamGenerateContent?alt=sse&key=${this.apiKey}`,
+    const encodedModel = encodeURIComponent(request.model);
+    const response = await safeFetch(
+      `${this.baseUrl}/models/${encodedModel}:streamGenerateContent?alt=sse`,
       {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
+          "x-goog-api-key": this.apiKey,
         },
         body: JSON.stringify({
           contents,
@@ -82,62 +107,51 @@ export class GoogleProvider implements LLMClient {
             maxOutputTokens: request.maxTokens,
           },
         }),
+        timeoutMs: OUTBOUND_FETCH_LIMITS.llmTimeoutMs,
+        maxRedirects: 0,
+        signal: request.signal,
       }
     );
 
     if (!response.ok) {
-      const error = await response.text();
-      throw new Error(`Google API error: ${error}`);
+      await response.body?.cancel().catch(() => undefined);
+      throw new Error(`Google API error (HTTP ${response.status})`);
     }
 
     const reader = response.body?.getReader();
     if (!reader) throw new Error("No response body");
 
-    const decoder = new TextDecoder();
-    let buffer = "";
     let inputTokens: number | undefined;
     let outputTokens: number | undefined;
 
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
+    for await (const data of parseSSEStream(reader)) {
+      if (request.signal?.aborted) break;
+      try {
+        const parsed = JSON.parse(data);
 
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split("\n");
-      buffer = lines.pop() || "";
-
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (trimmed.startsWith("data: ")) {
-          const data = trimmed.slice(6);
-          try {
-            const parsed = JSON.parse(data);
-
-            if (parsed.usageMetadata) {
-              inputTokens = parsed.usageMetadata.promptTokenCount;
-              outputTokens = parsed.usageMetadata.candidatesTokenCount;
-            }
-
-            const text = parsed.candidates?.[0]?.content?.parts?.[0]?.text;
-            if (text) {
-              yield {
-                type: "content" as const,
-                content: text,
-                done: false,
-              };
-            }
-
-            if (parsed.candidates?.[0]?.finishReason) {
-              yield {
-                type: "done" as const,
-                inputTokens,
-                outputTokens,
-              };
-            }
-          } catch {
-            // Skip invalid JSON
-          }
+        if (parsed.usageMetadata) {
+          inputTokens = parsed.usageMetadata.promptTokenCount;
+          outputTokens = parsed.usageMetadata.candidatesTokenCount;
         }
+
+        const text = parsed.candidates?.[0]?.content?.parts?.[0]?.text;
+        if (text) {
+          yield {
+            type: "content" as const,
+            content: text,
+            done: false,
+          };
+        }
+
+        if (parsed.candidates?.[0]?.finishReason) {
+          yield {
+            type: "done" as const,
+            inputTokens,
+            outputTokens,
+          };
+        }
+      } catch {
+        // Skip invalid JSON
       }
     }
   }

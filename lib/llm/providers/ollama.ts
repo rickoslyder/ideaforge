@@ -1,14 +1,28 @@
 import type { LLMClient, ChatRequest, ChatResponse, StreamChunk, ProviderConfig } from "../types";
+import { OUTBOUND_FETCH_LIMITS } from "@/lib/state/security-policy";
+import {
+  isLocalOllamaAllowed,
+  readBoundedResponseJson,
+  safeFetch,
+} from "@/lib/primitives/http-safe";
+
+interface OllamaChatResponse {
+  model: string;
+  message?: { content?: string };
+  prompt_eval_count?: number;
+  eval_count?: number;
+  done_reason?: string;
+}
 
 export class OllamaProvider implements LLMClient {
   private baseUrl: string;
 
   constructor(config: ProviderConfig) {
-    this.baseUrl = config.baseUrl || "http://localhost:11434";
+    this.baseUrl = (config.baseUrl || "http://localhost:11434").replace(/\/+$/, "");
   }
 
   async chat(request: ChatRequest): Promise<ChatResponse> {
-    const response = await fetch(`${this.baseUrl}/api/chat`, {
+    const response = await safeFetch(`${this.baseUrl}/api/chat`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -22,14 +36,19 @@ export class OllamaProvider implements LLMClient {
           num_predict: request.maxTokens,
         },
       }),
+      timeoutMs: OUTBOUND_FETCH_LIMITS.llmTimeoutMs,
+      maxRedirects: 0,
+      allowHttp: false,
+      allowLocalOllama: isLocalOllamaAllowed(),
+      signal: request.signal,
     });
 
     if (!response.ok) {
-      const error = await response.text();
-      throw new Error(`Ollama API error: ${error}`);
+      await response.body?.cancel().catch(() => undefined);
+      throw new Error(`Ollama API error (HTTP ${response.status})`);
     }
 
-    const data = await response.json();
+    const data = await readBoundedResponseJson<OllamaChatResponse>(response);
 
     return {
       content: data.message?.content || "",
@@ -41,7 +60,7 @@ export class OllamaProvider implements LLMClient {
   }
 
   async *streamChat(request: ChatRequest): AsyncGenerator<StreamChunk> {
-    const response = await fetch(`${this.baseUrl}/api/chat`, {
+    const response = await safeFetch(`${this.baseUrl}/api/chat`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -55,11 +74,16 @@ export class OllamaProvider implements LLMClient {
           num_predict: request.maxTokens,
         },
       }),
+      timeoutMs: OUTBOUND_FETCH_LIMITS.llmTimeoutMs,
+      maxRedirects: 0,
+      allowHttp: false,
+      allowLocalOllama: isLocalOllamaAllowed(),
+      signal: request.signal,
     });
 
     if (!response.ok) {
-      const error = await response.text();
-      throw new Error(`Ollama API error: ${error}`);
+      await response.body?.cancel().catch(() => undefined);
+      throw new Error(`Ollama API error (HTTP ${response.status})`);
     }
 
     const reader = response.body?.getReader();
@@ -70,42 +94,48 @@ export class OllamaProvider implements LLMClient {
     let inputTokens: number | undefined;
     let outputTokens: number | undefined;
 
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
+    try {
+      while (true) {
+        if (request.signal?.aborted) break;
+        const { done, value } = await reader.read();
+        if (done) break;
 
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split("\n");
-      buffer = lines.pop() || "";
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop() || "";
 
-      for (const line of lines) {
-        if (!line.trim()) continue;
+        for (const line of lines) {
+          if (!line.trim()) continue;
 
-        try {
-          const parsed = JSON.parse(line);
+          try {
+            const parsed = JSON.parse(line);
 
-          if (parsed.message?.content) {
-            yield {
-              type: "content" as const,
-              content: parsed.message.content,
-              done: false,
-            };
+            if (parsed.message?.content) {
+              yield {
+                type: "content" as const,
+                content: parsed.message.content,
+                done: false,
+              };
+            }
+
+            if (parsed.done) {
+              inputTokens = parsed.prompt_eval_count;
+              outputTokens = parsed.eval_count;
+
+              yield {
+                type: "done" as const,
+                inputTokens,
+                outputTokens,
+              };
+            }
+          } catch {
+            // Skip invalid JSON
           }
-
-          if (parsed.done) {
-            inputTokens = parsed.prompt_eval_count;
-            outputTokens = parsed.eval_count;
-
-            yield {
-              type: "done" as const,
-              inputTokens,
-              outputTokens,
-            };
-          }
-        } catch {
-          // Skip invalid JSON
         }
       }
+    } finally {
+      await reader.cancel().catch(() => undefined);
+      reader.releaseLock();
     }
   }
 }

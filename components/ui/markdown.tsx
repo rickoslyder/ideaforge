@@ -5,6 +5,7 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Copy, Check } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { sanitizeSafeHref } from "@/lib/primitives/url-safety";
 
 interface MarkdownProps {
   content: string;
@@ -72,17 +73,23 @@ function MarkdownComponent({ content, className }: MarkdownProps) {
         remarkPlugins={[remarkGfm]}
         components={{
           code: CodeBlock,
-          // Style links
-          a: ({ href, children }) => (
-            <a
-              href={href}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="text-primary hover:underline"
-            >
-              {children}
-            </a>
-          ),
+          // Style and sanitize links (block javascript:, vbscript:, data:, //evil.com, /\evil.com)
+          a: ({ href, children }) => {
+            const safeHref = sanitizeSafeHref(href);
+            if (!safeHref) {
+              return <span className="text-muted-foreground">{children}</span>;
+            }
+            return (
+              <a
+                href={safeHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-primary hover:underline"
+              >
+                {children}
+              </a>
+            );
+          },
           // Style tables
           table: ({ children }) => (
             <div className="overflow-x-auto my-4">

@@ -1,7 +1,25 @@
 import type { LLMClient, ChatRequest, ChatResponse, StreamChunk, ProviderConfig } from "../types";
 import { parseSSEStream } from "../streaming";
+import { OUTBOUND_FETCH_LIMITS } from "@/lib/state/security-policy";
+import {
+  readBoundedResponseJson,
+  safeFetch,
+} from "@/lib/primitives/http-safe";
 
-// Custom provider for LiteLLM-compatible endpoints (OpenAI API format)
+interface CustomChatCompletionResponse {
+  model: string;
+  choices: Array<{
+    message?: { content?: string };
+    finish_reason?: string;
+  }>;
+  usage?: {
+    prompt_tokens?: number;
+    completion_tokens?: number;
+  };
+}
+
+// Custom provider for LiteLLM-compatible HTTPS endpoints (OpenAI API format)
+// Enforces SSRF protection via Layer-0 safeFetch (no private/loopback/metadata IPs).
 export class CustomProvider implements LLMClient {
   private apiKey: string;
   private baseUrl: string;
@@ -11,11 +29,11 @@ export class CustomProvider implements LLMClient {
     if (!config.baseUrl) {
       throw new Error("Custom provider requires a baseUrl");
     }
-    this.baseUrl = config.baseUrl;
+    this.baseUrl = config.baseUrl.replace(/\/+$/, "");
   }
 
   async chat(request: ChatRequest): Promise<ChatResponse> {
-    const response = await fetch(`${this.baseUrl}/chat/completions`, {
+    const response = await safeFetch(`${this.baseUrl}/chat/completions`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -28,27 +46,32 @@ export class CustomProvider implements LLMClient {
         max_tokens: request.maxTokens,
         stream: false,
       }),
+      timeoutMs: OUTBOUND_FETCH_LIMITS.llmTimeoutMs,
+      maxRedirects: 0,
+      allowHttp: false,
+      allowLocalOllama: false,
+      signal: request.signal,
     });
 
     if (!response.ok) {
-      const error = await response.text();
-      throw new Error(`Custom API error: ${error}`);
+      await response.body?.cancel().catch(() => undefined);
+      throw new Error(`Custom API error (HTTP ${response.status})`);
     }
 
-    const data = await response.json();
-    const choice = data.choices[0];
+    const data = await readBoundedResponseJson<CustomChatCompletionResponse>(response);
+    const choice = data.choices?.[0];
 
     return {
-      content: choice.message.content,
+      content: choice?.message?.content || "",
       model: data.model,
       inputTokens: data.usage?.prompt_tokens,
       outputTokens: data.usage?.completion_tokens,
-      finishReason: choice.finish_reason,
+      finishReason: choice?.finish_reason,
     };
   }
 
   async *streamChat(request: ChatRequest): AsyncGenerator<StreamChunk> {
-    const response = await fetch(`${this.baseUrl}/chat/completions`, {
+    const response = await safeFetch(`${this.baseUrl}/chat/completions`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -61,11 +84,16 @@ export class CustomProvider implements LLMClient {
         max_tokens: request.maxTokens,
         stream: true,
       }),
+      timeoutMs: OUTBOUND_FETCH_LIMITS.llmTimeoutMs,
+      maxRedirects: 0,
+      allowHttp: false,
+      allowLocalOllama: false,
+      signal: request.signal,
     });
 
     if (!response.ok) {
-      const error = await response.text();
-      throw new Error(`Custom API error: ${error}`);
+      await response.body?.cancel().catch(() => undefined);
+      throw new Error(`Custom API error (HTTP ${response.status})`);
     }
 
     const reader = response.body?.getReader();
@@ -75,6 +103,7 @@ export class CustomProvider implements LLMClient {
     let outputTokens: number | undefined;
 
     for await (const data of parseSSEStream(reader)) {
+      if (request.signal?.aborted) break;
       try {
         const parsed = JSON.parse(data);
 

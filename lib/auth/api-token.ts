@@ -1,3 +1,5 @@
+import { timingSafeEqual as nodeTimingSafeEqual } from "node:crypto";
+
 // API Token generation and validation utilities
 // Tokens are hashed (SHA-256) for storage - never stored in plain text
 
@@ -6,17 +8,26 @@ const TOKEN_LENGTH = 32; // Characters after prefix
 const TOKEN_ALPHABET =
   "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 
+// Largest multiple of TOKEN_ALPHABET.length (62) <= 256 to eliminate modulo bias
+const MAX_UNBIASED_BYTE = 256 - (256 % TOKEN_ALPHABET.length); // 248
+
 /**
- * Generate a secure random token
+ * Generate a cryptographically secure random token using rejection sampling
+ * (zero modulo bias).
  * Format: idfc_ + 32 alphanumeric characters
- * Example: idfc_abc123def456ghi789jkl012mno345pq
  */
 export function generateToken(): string {
-  const randomBytes = crypto.getRandomValues(new Uint8Array(TOKEN_LENGTH));
   let token = TOKEN_PREFIX;
+  const buf = new Uint8Array(64);
 
-  for (let i = 0; i < TOKEN_LENGTH; i++) {
-    token += TOKEN_ALPHABET[randomBytes[i] % TOKEN_ALPHABET.length];
+  while (token.length < TOKEN_PREFIX.length + TOKEN_LENGTH) {
+    crypto.getRandomValues(buf);
+    for (let i = 0; i < buf.length && token.length < TOKEN_PREFIX.length + TOKEN_LENGTH; i++) {
+      const byte = buf[i];
+      if (byte < MAX_UNBIASED_BYTE) {
+        token += TOKEN_ALPHABET[byte % TOKEN_ALPHABET.length];
+      }
+    }
   }
 
   return token;
@@ -24,13 +35,12 @@ export function generateToken(): string {
 
 /**
  * Extract the prefix from a token for identification
- * Returns first 8 chars after "idfc_" (e.g., "idfc_abc12345" -> "idfc_abc1")
+ * Returns idfc_ + first 4 chars of random part (9 chars total)
  */
 export function getTokenPrefix(token: string): string {
   if (!token.startsWith(TOKEN_PREFIX)) {
     throw new Error("Invalid token format");
   }
-  // Return idfc_ + first 4 chars of the random part
   return token.slice(0, TOKEN_PREFIX.length + 4);
 }
 
@@ -46,6 +56,22 @@ export async function hashToken(token: string): Promise<string> {
 }
 
 /**
+ * Constant-time UTF-8 string comparison safe against mismatched byte lengths.
+ */
+export function timingSafeEqualStrings(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+
+  if (bufA.length !== bufB.length) {
+    // Perform dummy comparison of equal length to avoid early-return timing delta
+    nodeTimingSafeEqual(bufA, bufA);
+    return false;
+  }
+
+  return nodeTimingSafeEqual(bufA, bufB);
+}
+
+/**
  * Validate token format
  */
 export function isValidTokenFormat(token: string): boolean {
@@ -56,7 +82,6 @@ export function isValidTokenFormat(token: string): boolean {
   if (randomPart.length !== TOKEN_LENGTH) {
     return false;
   }
-  // Check all characters are alphanumeric
   return /^[A-Za-z0-9]+$/.test(randomPart);
 }
 
@@ -73,7 +98,7 @@ export function extractTokenFromHeader(
   if (!authHeader.startsWith("Bearer ")) {
     return null;
   }
-  const token = authHeader.slice(7); // Remove "Bearer "
+  const token = authHeader.slice(7);
   if (!isValidTokenFormat(token)) {
     return null;
   }

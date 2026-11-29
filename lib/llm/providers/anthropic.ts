@@ -1,5 +1,20 @@
 import type { LLMClient, ChatRequest, ChatResponse, StreamChunk, ProviderConfig } from "../types";
 import { parseSSEStream } from "../streaming";
+import { OUTBOUND_FETCH_LIMITS } from "@/lib/state/security-policy";
+import {
+  readBoundedResponseJson,
+  safeFetch,
+} from "@/lib/primitives/http-safe";
+
+interface AnthropicMessageResponse {
+  model: string;
+  content?: Array<{ text?: string }>;
+  usage?: {
+    input_tokens?: number;
+    output_tokens?: number;
+  };
+  stop_reason?: string;
+}
 
 export class AnthropicProvider implements LLMClient {
   private apiKey: string;
@@ -7,15 +22,14 @@ export class AnthropicProvider implements LLMClient {
 
   constructor(config: ProviderConfig) {
     this.apiKey = config.apiKey;
-    this.baseUrl = config.baseUrl || "https://api.anthropic.com";
+    this.baseUrl = (config.baseUrl || "https://api.anthropic.com").replace(/\/+$/, "");
   }
 
   async chat(request: ChatRequest): Promise<ChatResponse> {
-    // Separate system message from conversation
     const systemMessage = request.messages.find((m) => m.role === "system");
     const conversationMessages = request.messages.filter((m) => m.role !== "system");
 
-    const response = await fetch(`${this.baseUrl}/v1/messages`, {
+    const response = await safeFetch(`${this.baseUrl}/v1/messages`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -32,17 +46,20 @@ export class AnthropicProvider implements LLMClient {
         max_tokens: request.maxTokens || 4096,
         temperature: request.temperature ?? 0.7,
       }),
+      timeoutMs: OUTBOUND_FETCH_LIMITS.llmTimeoutMs,
+      maxRedirects: 0,
+      signal: request.signal,
     });
 
     if (!response.ok) {
-      const error = await response.text();
-      throw new Error(`Anthropic API error: ${error}`);
+      await response.body?.cancel().catch(() => undefined);
+      throw new Error(`Anthropic API error (HTTP ${response.status})`);
     }
 
-    const data = await response.json();
+    const data = await readBoundedResponseJson<AnthropicMessageResponse>(response);
 
     return {
-      content: data.content[0].text,
+      content: data.content?.[0]?.text || "",
       model: data.model,
       inputTokens: data.usage?.input_tokens,
       outputTokens: data.usage?.output_tokens,
@@ -54,7 +71,7 @@ export class AnthropicProvider implements LLMClient {
     const systemMessage = request.messages.find((m) => m.role === "system");
     const conversationMessages = request.messages.filter((m) => m.role !== "system");
 
-    const response = await fetch(`${this.baseUrl}/v1/messages`, {
+    const response = await safeFetch(`${this.baseUrl}/v1/messages`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -72,11 +89,14 @@ export class AnthropicProvider implements LLMClient {
         temperature: request.temperature ?? 0.7,
         stream: true,
       }),
+      timeoutMs: OUTBOUND_FETCH_LIMITS.llmTimeoutMs,
+      maxRedirects: 0,
+      signal: request.signal,
     });
 
     if (!response.ok) {
-      const error = await response.text();
-      throw new Error(`Anthropic API error: ${error}`);
+      await response.body?.cancel().catch(() => undefined);
+      throw new Error(`Anthropic API error (HTTP ${response.status})`);
     }
 
     const reader = response.body?.getReader();
@@ -86,6 +106,7 @@ export class AnthropicProvider implements LLMClient {
     let outputTokens: number | undefined;
 
     for await (const data of parseSSEStream(reader)) {
+      if (request.signal?.aborted) break;
       try {
         const parsed = JSON.parse(data);
 

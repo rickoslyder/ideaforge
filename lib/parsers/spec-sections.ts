@@ -12,53 +12,56 @@ export function parseSpecIntoSections(content: string): ParsedSection[] {
   const sections: ParsedSection[] = [];
   const lines = content.split("\n");
 
-  let currentSection: Partial<ParsedSection> | null = null;
-  let sectionStartLine = 0;
+  let currentSection: {
+    title: string;
+    level: number;
+    startIndex: number;
+  } | null = null;
   let currentContent: string[] = [];
   let sectionIdCounter = 0;
+  let charOffset = 0;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
+    const lineStart = charOffset;
+    charOffset += line.length + 1; // +1 for newline separator
+
     const headingMatch = line.match(/^(#{1,6})\s+(.+)$/);
 
     if (headingMatch) {
-      // Save previous section
-      if (currentSection && currentSection.title) {
+      // Save previous section bounded by this heading's start offset
+      if (currentSection) {
         const sectionContent = currentContent.join("\n").trim();
         sections.push({
           id: `section-${sectionIdCounter++}`,
           title: currentSection.title,
           content: sectionContent,
-          level: currentSection.level || 1,
-          startIndex: currentSection.startIndex || 0,
-          endIndex: content.indexOf(sectionContent) + sectionContent.length,
+          level: currentSection.level,
+          startIndex: currentSection.startIndex,
+          endIndex: Math.max(currentSection.startIndex, lineStart - 1),
         });
       }
 
-      // Start new section
-      const level = headingMatch[1].length;
-      const title = headingMatch[2].trim();
       currentSection = {
-        title,
-        level,
-        startIndex: content.indexOf(line, sectionStartLine),
+        title: headingMatch[2].trim(),
+        level: headingMatch[1].length,
+        startIndex: lineStart,
       };
       currentContent = [];
-      sectionStartLine = i;
     } else if (currentSection) {
       currentContent.push(line);
     }
   }
 
-  // Don't forget the last section
-  if (currentSection && currentSection.title) {
+  // Save the final section
+  if (currentSection) {
     const sectionContent = currentContent.join("\n").trim();
     sections.push({
       id: `section-${sectionIdCounter}`,
       title: currentSection.title,
       content: sectionContent,
-      level: currentSection.level || 1,
-      startIndex: currentSection.startIndex || 0,
+      level: currentSection.level,
+      startIndex: currentSection.startIndex,
       endIndex: content.length,
     });
   }
@@ -75,7 +78,8 @@ export function parseIntoParagraphs(content: string): ParsedSection[] {
   parts.forEach((part, index) => {
     const trimmed = part.trim();
     if (trimmed) {
-      const startIndex = content.indexOf(trimmed, currentIndex);
+      const found = content.indexOf(trimmed, currentIndex);
+      const startIndex = found >= 0 ? found : currentIndex;
       paragraphs.push({
         id: `para-${index}`,
         title: `Paragraph ${index + 1}`,
