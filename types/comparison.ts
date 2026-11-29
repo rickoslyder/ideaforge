@@ -1,4 +1,5 @@
 import type { Provider } from "@/lib/llm/types";
+import type { StreamState } from "@/lib/state/workflow-stream-machine";
 
 export interface SelectedModel {
   id: string;
@@ -11,6 +12,8 @@ export interface ComparisonColumn {
   modelId: string;
   content: string;
   isStreaming: boolean;
+  streamState?: StreamState;
+  streamGeneration?: number;
   error?: string;
   inputTokens?: number;
   outputTokens?: number;

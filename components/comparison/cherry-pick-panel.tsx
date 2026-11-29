@@ -47,8 +47,9 @@ export function CherryPickPanel({
   }, [models, columns]);
 
   const isSectionSelected = (modelId: string, sectionId: string) => {
+    const key = `${modelId}-${sectionId}`;
     return cherryPickedSections.some(
-      (s) => s.modelId === modelId && s.sectionId === sectionId
+      (s) => s.modelId === modelId && (s.sectionId === key || s.sectionId === sectionId)
     );
   };
 

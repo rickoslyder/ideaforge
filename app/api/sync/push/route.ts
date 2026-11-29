@@ -2,22 +2,43 @@ import { NextResponse } from "next/server";
 import { auth } from "@clerk/nextjs/server";
 import { pushChanges } from "@/lib/sync/push";
 import type { QueuedChange } from "@/lib/sync/queue";
+import { API_BODY_LIMITS } from "@/lib/state/security-policy";
+import { SYNC_OPERATIONS } from "@/lib/state/sync-machine";
+import {
+  apiErrorResponse,
+  readBoundedJson,
+  toApiErrorResponse,
+} from "@/lib/primitives/api-boundary";
+
+const ALLOWED_ENTITY_TYPES = new Set(["project", "message", "attachment"]);
+const ALLOWED_OPERATIONS = new Set<string>(SYNC_OPERATIONS);
+const MAX_CHANGES_PER_BATCH = 200;
 
 export async function POST(request: Request) {
   try {
     const { userId } = await auth();
 
     if (!userId) {
-      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+      return apiErrorResponse("unauthorized", "Unauthorized");
     }
 
-    const body = await request.json();
-    const changes = body.changes as QueuedChange[];
+    const body = await readBoundedJson<{ changes?: unknown }>(
+      request,
+      API_BODY_LIMITS.syncJsonBytes
+    );
+    const changes = body.changes;
 
     if (!Array.isArray(changes)) {
-      return NextResponse.json(
-        { error: "Invalid request: changes must be an array" },
-        { status: 400 }
+      return apiErrorResponse(
+        "bad_request",
+        "Invalid request: changes must be an array"
+      );
+    }
+
+    if (changes.length > MAX_CHANGES_PER_BATCH) {
+      return apiErrorResponse(
+        "payload_too_large",
+        `Maximum ${MAX_CHANGES_PER_BATCH} changes per push batch`
       );
     }
 
@@ -30,24 +51,34 @@ export async function POST(request: Request) {
       });
     }
 
-    // Validate changes
-    for (const change of changes) {
-      if (!change.entityType || !change.operation || !change.localId) {
-        return NextResponse.json(
-          { error: "Invalid change: missing required fields" },
-          { status: 400 }
+    for (const rawChange of changes) {
+      if (!rawChange || typeof rawChange !== "object") {
+        return apiErrorResponse(
+          "bad_request",
+          "Invalid change: missing required fields"
+        );
+      }
+      const change = rawChange as Partial<QueuedChange>;
+      if (
+        typeof change.entityType !== "string" ||
+        !ALLOWED_ENTITY_TYPES.has(change.entityType) ||
+        typeof change.operation !== "string" ||
+        !ALLOWED_OPERATIONS.has(change.operation) ||
+        typeof change.localId !== "string" ||
+        change.localId.trim().length === 0 ||
+        change.localId.length > 128
+      ) {
+        return apiErrorResponse(
+          "bad_request",
+          "Invalid change: missing or invalid required fields"
         );
       }
     }
 
-    const summary = await pushChanges(changes, userId);
+    const summary = await pushChanges(changes as QueuedChange[], userId);
 
     return NextResponse.json(summary);
   } catch (error) {
-    console.error("Push sync error:", error);
-    return NextResponse.json(
-      { error: "Internal server error" },
-      { status: 500 }
-    );
+    return toApiErrorResponse(error, "Internal server error");
   }
 }

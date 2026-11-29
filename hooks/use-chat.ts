@@ -7,6 +7,7 @@ import type { Provider } from "@/lib/llm/types";
 import { parseSSEStreamChunks } from "@/lib/llm/streaming";
 import { useLocalMessages, createLocalMessage } from "@/lib/local-db/hooks";
 import type { LocalMessage } from "@/lib/local-db/schema";
+import { isStreamGenerationCurrent } from "@/lib/state/workflow-stream-machine";
 
 interface UseChatOptions {
   projectId: string;
@@ -26,7 +27,6 @@ interface UseChatReturn extends ChatState {
   setMessages: (messages: Message[]) => void;
 }
 
-// Convert LocalMessage to Message type
 function toMessage(local: LocalMessage): Message {
   return {
     id: local.localId,
@@ -60,7 +60,6 @@ export function useChat({
   onMessage,
   onError,
 }: UseChatOptions): UseChatReturn {
-  // Load persisted messages from IndexedDB
   const localMessages = useLocalMessages(projectId, phase);
 
   const [messages, setMessages] = useState<Message[]>([]);
@@ -71,6 +70,18 @@ export function useChat({
   const [initialized, setInitialized] = useState(false);
 
   const abortControllerRef = useRef<AbortController | null>(null);
+  const streamGenerationRef = useRef<number>(0);
+  const messagesRef = useRef<Message[]>(messages);
+  messagesRef.current = messages;
+
+  // Abort in-flight stream on unmount and fence any late chunks
+  useEffect(() => {
+    return () => {
+      streamGenerationRef.current += 1;
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+    };
+  }, []);
 
   // Initialize messages from local storage
   useEffect(() => {
@@ -83,6 +94,7 @@ export function useChat({
   }, [localMessages, initialized]);
 
   const stop = useCallback(() => {
+    streamGenerationRef.current += 1;
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
       abortControllerRef.current = null;
@@ -93,54 +105,62 @@ export function useChat({
 
   const sendMessage = useCallback(
     async (content: string) => {
-      if (!content.trim()) return;
+      const trimmed = content.trim();
+      if (!trimmed) return;
+
+      // Abort any prior in-flight request and advance monotonic stream generation
+      abortControllerRef.current?.abort();
+      const generation = streamGenerationRef.current + 1;
+      streamGenerationRef.current = generation;
+
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
 
       setError(null);
       setIsLoading(true);
 
-      // Create user message
+      const priorMessages = messagesRef.current;
+
       const userMessage: Message = {
         id: nanoid(),
         projectId,
         phase,
         role: "user",
-        content: content.trim(),
+        content: trimmed,
         createdAt: new Date().toISOString(),
       };
 
       setMessages((prev) => [...prev, userMessage]);
 
-      // Persist user message to IndexedDB
       try {
         await createLocalMessage(projectId, {
           phase,
           role: "user",
-          content: content.trim(),
+          content: trimmed,
         });
       } catch (err) {
         console.error("Failed to persist user message:", err);
       }
 
-      // Create abort controller for this request
-      abortControllerRef.current = new AbortController();
-
-      // Initialize streaming message
       const streamingId = nanoid();
-      setStreamingMessage({
-        id: streamingId,
-        role: "assistant",
-        content: "",
-        isStreaming: true,
-      });
+      if (isStreamGenerationCurrent(streamGenerationRef.current, generation)) {
+        setStreamingMessage({
+          id: streamingId,
+          role: "assistant",
+          content: "",
+          isStreaming: true,
+        });
+      }
+
+      let fullContent = "";
 
       try {
-        // Build messages array for API
         const apiMessages = [
           ...(systemPrompt
             ? [{ role: "system" as const, content: systemPrompt }]
             : []),
-          ...messages.map((m) => ({ role: m.role, content: m.content })),
-          { role: "user" as const, content: content.trim() },
+          ...priorMessages.map((m) => ({ role: m.role, content: m.content })),
+          { role: "user" as const, content: trimmed },
         ];
 
         const response = await fetch("/api/llm/chat", {
@@ -153,7 +173,7 @@ export function useChat({
             stream: true,
             maxTokens,
           }),
-          signal: abortControllerRef.current.signal,
+          signal: controller.signal,
         });
 
         if (!response.ok) {
@@ -165,12 +185,13 @@ export function useChat({
           throw new Error("No response body");
         }
 
-        // Parse SSE stream
-        let fullContent = "";
         const startTime = Date.now();
 
         for await (const chunk of parseSSEStreamChunks(response.body)) {
-          if (abortControllerRef.current?.signal.aborted) {
+          if (
+            controller.signal.aborted ||
+            !isStreamGenerationCurrent(streamGenerationRef.current, generation)
+          ) {
             break;
           }
 
@@ -187,7 +208,10 @@ export function useChat({
           }
         }
 
-        // Create final assistant message
+        if (!isStreamGenerationCurrent(streamGenerationRef.current, generation)) {
+          return;
+        }
+
         const assistantMessage: Message = {
           id: streamingId,
           projectId,
@@ -205,7 +229,6 @@ export function useChat({
         setMessages((prev) => [...prev, assistantMessage]);
         setStreamingMessage(null);
 
-        // Persist assistant message to IndexedDB
         try {
           await createLocalMessage(projectId, {
             phase,
@@ -221,29 +244,36 @@ export function useChat({
         await onMessage?.(assistantMessage);
       } catch (err) {
         if (err instanceof Error && err.name === "AbortError") {
-          // Request was cancelled, finalize streaming message if any content
-          if (streamingMessage?.content) {
+          // Request cancelled: finalize partial message using accumulated fullContent (never stale closure)
+          if (fullContent) {
             const partialMessage: Message = {
               id: streamingId,
               projectId,
               phase,
               role: "assistant",
-              content: streamingMessage.content,
+              content: fullContent,
               createdAt: new Date().toISOString(),
               metadata: { model, provider },
             };
             setMessages((prev) => [...prev, partialMessage]);
           }
-        } else {
+        } else if (isStreamGenerationCurrent(streamGenerationRef.current, generation)) {
           const errorMessage =
             err instanceof Error ? err.message : "An error occurred";
           setError(errorMessage);
           onError?.(err instanceof Error ? err : new Error(errorMessage));
         }
-        setStreamingMessage(null);
+
+        if (isStreamGenerationCurrent(streamGenerationRef.current, generation)) {
+          setStreamingMessage(null);
+        }
       } finally {
-        setIsLoading(false);
-        abortControllerRef.current = null;
+        if (isStreamGenerationCurrent(streamGenerationRef.current, generation)) {
+          setIsLoading(false);
+        }
+        if (abortControllerRef.current === controller) {
+          abortControllerRef.current = null;
+        }
       }
     },
     [
@@ -253,16 +283,18 @@ export function useChat({
       provider,
       systemPrompt,
       maxTokens,
-      messages,
-      streamingMessage,
       onMessage,
       onError,
     ]
   );
 
   const clearMessages = useCallback(() => {
+    streamGenerationRef.current += 1;
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
     setMessages([]);
     setStreamingMessage(null);
+    setIsLoading(false);
     setError(null);
   }, []);
 
