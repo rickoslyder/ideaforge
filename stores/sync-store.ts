@@ -1,7 +1,9 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
+import type { SyncUiState } from "@/lib/state/sync-machine";
+import { advanceSyncWatermark } from "@/lib/sync/conflict-resolver";
 
-export type SyncState = "idle" | "syncing" | "error" | "offline";
+export type SyncState = SyncUiState;
 
 export interface SyncConflict {
   id: string;
@@ -47,8 +49,11 @@ export const useSyncStore = create<SyncStore>()(
       error: null,
 
       setSyncState: (syncState) => set({ syncState }),
-      setLastSyncedAt: (lastSyncedAt) => set({ lastSyncedAt }),
-      setPendingChanges: (pendingChanges) => set({ pendingChanges }),
+      setLastSyncedAt: (lastSyncedAt) =>
+        set((state) => ({
+          lastSyncedAt: advanceSyncWatermark(state.lastSyncedAt, [lastSyncedAt], lastSyncedAt),
+        })),
+      setPendingChanges: (pendingChanges) => set({ pendingChanges: Math.max(0, pendingChanges) }),
       incrementPendingChanges: () =>
         set((state) => ({ pendingChanges: state.pendingChanges + 1 })),
       decrementPendingChanges: () =>

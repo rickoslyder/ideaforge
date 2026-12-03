@@ -105,6 +105,7 @@ export function useComparison() {
     removeCherryPick: store.removeCherryPick,
     clearCherryPicks: store.clearCherryPicks,
     reorderCherryPicks: store.reorderCherryPicks,
+    canCommitMerge: store.canCommitMerge,
     getMergedContent,
   };
 }

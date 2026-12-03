@@ -1,68 +1,86 @@
 import { NextRequest, NextResponse } from "next/server";
 import { auth } from "@clerk/nextjs/server";
 import { getApiTokens, createApiToken } from "@/lib/db/queries/api-tokens";
+import { API_BODY_LIMITS } from "@/lib/state/security-policy";
+import {
+  apiErrorResponse,
+  readBoundedJson,
+  toApiErrorResponse,
+} from "@/lib/primitives/api-boundary";
 
-/**
- * GET /api/settings/tokens
- * List all API tokens for the current user (excludes revoked)
- */
+const ALLOWED_TOKEN_SCOPES = new Set(["capture:write", "capture:read"]);
+
 export async function GET() {
   const { userId } = await auth();
   if (!userId) {
-    return new Response("Unauthorized", { status: 401 });
+    return apiErrorResponse("unauthorized", "Unauthorized");
   }
 
   try {
     const tokens = await getApiTokens(userId);
     return NextResponse.json({ tokens });
   } catch (error) {
-    console.error("Error fetching API tokens:", error);
-    return new Response("Failed to fetch API tokens", { status: 500 });
+    return toApiErrorResponse(error, "Failed to fetch API tokens");
   }
 }
 
-/**
- * POST /api/settings/tokens
- * Create a new API token
- *
- * Body:
- * - name: string (required) - Name for the token (e.g., "Chrome Extension")
- * - scopes?: string[] - Allowed scopes (default: ["capture:write"])
- * - expiresInDays?: number - Optional expiration in days
- *
- * Response includes the raw token (only shown once!)
- */
 export async function POST(req: NextRequest) {
   const { userId } = await auth();
   if (!userId) {
-    return new Response("Unauthorized", { status: 401 });
+    return apiErrorResponse("unauthorized", "Unauthorized");
   }
 
   try {
-    const body = await req.json();
-    const { name, scopes, expiresInDays } = body as {
-      name: string;
-      scopes?: string[];
-      expiresInDays?: number;
-    };
+    const body = await readBoundedJson<{
+      name?: unknown;
+      scopes?: unknown;
+      expiresInDays?: unknown;
+    }>(req, API_BODY_LIMITS.defaultJsonBytes);
+
+    const { name, scopes, expiresInDays } = body;
 
     if (!name || typeof name !== "string" || name.trim().length === 0) {
-      return NextResponse.json(
-        { error: "Token name is required" },
-        { status: 400 }
-      );
+      return apiErrorResponse("bad_request", "Token name is required");
     }
 
     if (name.length > 100) {
-      return NextResponse.json(
-        { error: "Token name must be 100 characters or less" },
-        { status: 400 }
+      return apiErrorResponse(
+        "bad_request",
+        "Token name must be 100 characters or less"
       );
     }
 
+    let safeScopes: string[] | undefined;
+    if (scopes !== undefined) {
+      if (
+        !Array.isArray(scopes) ||
+        scopes.length === 0 ||
+        !scopes.every((s) => typeof s === "string" && ALLOWED_TOKEN_SCOPES.has(s))
+      ) {
+        return apiErrorResponse("bad_request", "Invalid token scopes");
+      }
+      safeScopes = scopes;
+    }
+
+    let safeExpiresInDays: number | undefined;
+    if (expiresInDays !== undefined && expiresInDays !== null) {
+      if (
+        typeof expiresInDays !== "number" ||
+        !Number.isFinite(expiresInDays) ||
+        expiresInDays <= 0 ||
+        expiresInDays > 3650
+      ) {
+        return apiErrorResponse(
+          "bad_request",
+          "expiresInDays must be between 1 and 3650"
+        );
+      }
+      safeExpiresInDays = expiresInDays;
+    }
+
     const result = await createApiToken(userId, name.trim(), {
-      scopes,
-      expiresInDays,
+      scopes: safeScopes,
+      expiresInDays: safeExpiresInDays,
     });
 
     return NextResponse.json({
@@ -75,7 +93,6 @@ export async function POST(req: NextRequest) {
       createdAt: result.record.created_at,
     });
   } catch (error) {
-    console.error("Error creating API token:", error);
-    return new Response("Failed to create API token", { status: 500 });
+    return toApiErrorResponse(error, "Failed to create API token");
   }
 }

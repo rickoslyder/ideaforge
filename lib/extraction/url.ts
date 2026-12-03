@@ -1,4 +1,12 @@
 import * as cheerio from "cheerio";
+import { OUTBOUND_FETCH_LIMITS } from "@/lib/state/security-policy";
+import {
+  OutboundHttpError,
+  assertSafeRemoteUrl,
+  readBoundedResponseText,
+  safeFetch,
+  type DnsLookupFn,
+} from "@/lib/primitives/http-safe";
 
 const JINA_READER_URL = "https://r.jina.ai/";
 
@@ -8,46 +16,101 @@ export interface UrlExtractionResult {
   title?: string;
   source: "jina" | "direct" | "failed";
   error?: string;
+  blocked?: boolean;
+}
+
+export interface ExtractUrlOptions {
+  signal?: AbortSignal;
+  lookupFn?: DnsLookupFn;
+  maxResponseBytes?: number;
+  skipJina?: boolean;
 }
 
 export async function extractUrlContent(
-  url: string
+  url: string,
+  options: ExtractUrlOptions = {}
 ): Promise<UrlExtractionResult> {
-  // Try Jina Reader first (better quality)
-  try {
-    const jinaResponse = await fetch(
-      `${JINA_READER_URL}${encodeURIComponent(url)}`,
-      {
-        headers: {
-          Accept: "text/plain",
-        },
-        signal: AbortSignal.timeout(30000), // 30s timeout
-      }
-    );
+  const maxBytes = options.maxResponseBytes ?? OUTBOUND_FETCH_LIMITS.maxResponseBytes;
 
-    if (jinaResponse.ok) {
-      const content = await jinaResponse.text();
-      return {
-        success: true,
-        content: content.trim(),
-        source: "jina",
-      };
-    }
+  // Validate target URL syntax + DNS/IP SSRF rules BEFORE any outbound call (including Jina)
+  let validatedTarget: URL;
+  try {
+    validatedTarget = await assertSafeRemoteUrl(url, {
+      allowHttp: false,
+      allowLocalOllama: false,
+      lookupFn: options.lookupFn,
+    });
   } catch (error) {
-    console.warn("Jina Reader failed, falling back to direct fetch:", error);
+    return {
+      success: false,
+      source: "failed",
+      blocked: true,
+      error:
+        error instanceof OutboundHttpError
+          ? error.message
+          : "URL blocked by security policy",
+    };
   }
 
-  // Fallback to direct fetch + cheerio
+  const normalizedUrl = validatedTarget.toString();
+
+  // Try Jina Reader first unless skipped
+  if (!options.skipJina) {
+    try {
+      const jinaResponse = await safeFetch(
+        `${JINA_READER_URL}${encodeURIComponent(normalizedUrl)}`,
+        {
+          headers: {
+            Accept: "text/plain",
+          },
+          timeoutMs: OUTBOUND_FETCH_LIMITS.defaultTimeoutMs,
+          maxRedirects: 0,
+          allowHttp: false,
+          allowLocalOllama: false,
+          lookupFn: options.lookupFn,
+          signal: options.signal,
+        }
+      );
+
+      if (jinaResponse.ok) {
+        const content = await readBoundedResponseText(jinaResponse, maxBytes, {
+          signal: options.signal,
+        });
+        return {
+          success: true,
+          content: content.trim(),
+          source: "jina",
+        };
+      }
+      await jinaResponse.body?.cancel().catch(() => undefined);
+    } catch (error) {
+      if (
+        error instanceof OutboundHttpError &&
+        error.code === "client_closed_request"
+      ) {
+        throw error;
+      }
+      // Fall back to direct fetch if Jina fails
+    }
+  }
+
+  // Fallback to direct safe fetch (re-validating redirects per hop) + cheerio
   try {
-    const directResponse = await fetch(url, {
+    const directResponse = await safeFetch(normalizedUrl, {
       headers: {
         "User-Agent":
           "Mozilla/5.0 (compatible; IdeaForge/1.0; +https://ideaforge.app)",
       },
-      signal: AbortSignal.timeout(15000), // 15s timeout
+      timeoutMs: OUTBOUND_FETCH_LIMITS.defaultTimeoutMs,
+      maxRedirects: OUTBOUND_FETCH_LIMITS.maxRedirects,
+      allowHttp: false,
+      allowLocalOllama: false,
+      lookupFn: options.lookupFn,
+      signal: options.signal,
     });
 
     if (!directResponse.ok) {
+      await directResponse.body?.cancel().catch(() => undefined);
       return {
         success: false,
         source: "failed",
@@ -55,7 +118,9 @@ export async function extractUrlContent(
       };
     }
 
-    const html = await directResponse.text();
+    const html = await readBoundedResponseText(directResponse, maxBytes, {
+      signal: options.signal,
+    });
     const result = extractTextFromHtml(html);
 
     return {
@@ -65,15 +130,22 @@ export async function extractUrlContent(
       source: "direct",
     };
   } catch (error) {
+    if (
+      error instanceof OutboundHttpError &&
+      error.code === "client_closed_request"
+    ) {
+      throw error;
+    }
     return {
       success: false,
       source: "failed",
-      error: error instanceof Error ? error.message : "Unknown error",
+      blocked: error instanceof OutboundHttpError && error.code === "bad_request",
+      error: error instanceof Error ? error.message : "Failed to extract URL content",
     };
   }
 }
 
-function extractTextFromHtml(html: string): { content: string; title?: string } {
+export function extractTextFromHtml(html: string): { content: string; title?: string } {
   const $ = cheerio.load(html);
 
   // Get title
@@ -85,15 +157,11 @@ function extractTextFromHtml(html: string): { content: string; title?: string } 
   ).remove();
 
   // Try to find main content
-  const mainContent =
-    $("main, article, .content, #content, .post, .article, [role=main]").first();
+  const mainContent = $(
+    "main, article, .content, #content, .post, .article, [role=main]"
+  ).first();
 
-  let text: string;
-  if (mainContent.length) {
-    text = mainContent.text();
-  } else {
-    text = $("body").text();
-  }
+  const text = mainContent.length ? mainContent.text() : $("body").text();
 
   // Clean up whitespace
   const cleanedText = text

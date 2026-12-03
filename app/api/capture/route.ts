@@ -3,6 +3,20 @@ import { extractTokenFromHeader } from "@/lib/auth/api-token";
 import { validateToken } from "@/lib/db/queries/api-tokens";
 import { createCapture, createCaptureAsProject } from "@/lib/db/queries/captures";
 import type { CaptureSourceType } from "@/lib/db/types";
+import { API_BODY_LIMITS } from "@/lib/state/security-policy";
+import {
+  apiErrorResponse,
+  readBoundedJson,
+  toApiErrorResponse,
+} from "@/lib/primitives/api-boundary";
+import { sanitizeSafeHref } from "@/lib/primitives/url-safety";
+
+const ALLOWED_SOURCE_TYPES = new Set<CaptureSourceType>([
+  "api",
+  "extension",
+  "pwa",
+  "share",
+]);
 
 // CORS headers for browser extension
 const corsHeaders = {
@@ -11,10 +25,6 @@ const corsHeaders = {
   "Access-Control-Allow-Headers": "Content-Type, Authorization",
 };
 
-/**
- * OPTIONS /api/capture
- * Handle CORS preflight for browser extensions
- */
 export async function OPTIONS() {
   return new NextResponse(null, {
     status: 204,
@@ -22,55 +32,41 @@ export async function OPTIONS() {
   });
 }
 
-/**
- * POST /api/capture
- * Create a quick capture (token-authenticated)
- *
- * Headers:
- * - Authorization: Bearer idfc_...
- *
- * Body:
- * - title: string (required) - Title for the capture
- * - idea?: string - Main idea content
- * - source_url?: string - URL where the idea came from
- * - source_title?: string - Title of the source page
- * - selected_text?: string - Text that was highlighted
- * - tags?: string[] - Tags for organization
- * - metadata?: object - Additional flexible data
- * - create_project?: boolean - true = create project directly, false = add to inbox
- *
- * Response:
- * - If create_project: true → { success, project: { id, local_id, name, url } }
- * - If create_project: false → { success, capture: { id, title, created_at } }
- */
 export async function POST(req: NextRequest) {
-  // Validate token
   const token = extractTokenFromHeader(req.headers.get("authorization"));
   if (!token) {
-    return NextResponse.json(
-      { error: "Missing or invalid authorization token" },
-      { status: 401, headers: corsHeaders }
+    return apiErrorResponse(
+      "unauthorized",
+      "Missing or invalid authorization token",
+      corsHeaders
     );
   }
 
   const validation = await validateToken(token);
   if (!validation.valid) {
-    return NextResponse.json(
-      { error: validation.error },
-      { status: 401, headers: corsHeaders }
-    );
+    return apiErrorResponse("unauthorized", validation.error, corsHeaders);
   }
 
-  // Check scope
   if (!validation.scopes.includes("capture:write")) {
-    return NextResponse.json(
-      { error: "Token does not have capture:write scope" },
-      { status: 403, headers: corsHeaders }
+    return apiErrorResponse(
+      "forbidden",
+      "Token does not have capture:write scope",
+      corsHeaders
     );
   }
 
   try {
-    const body = await req.json();
+    const body = await readBoundedJson<{
+      title?: unknown;
+      idea?: unknown;
+      source_url?: unknown;
+      source_title?: unknown;
+      selected_text?: unknown;
+      tags?: unknown;
+      metadata?: unknown;
+      create_project?: unknown;
+    }>(req, API_BODY_LIMITS.defaultJsonBytes);
+
     const {
       title,
       idea,
@@ -80,74 +76,114 @@ export async function POST(req: NextRequest) {
       tags,
       metadata,
       create_project,
-    } = body as {
-      title: string;
-      idea?: string;
-      source_url?: string;
-      source_title?: string;
-      selected_text?: string;
-      tags?: string[];
-      metadata?: Record<string, unknown>;
-      create_project?: boolean;
-    };
+    } = body;
 
-    // Validate required fields
     if (!title || typeof title !== "string" || title.trim().length === 0) {
-      return NextResponse.json(
-        { error: "Title is required" },
-        { status: 400, headers: corsHeaders }
-      );
+      return apiErrorResponse("bad_request", "Title is required", corsHeaders);
     }
 
-    // Validate field lengths
     if (title.length > 200) {
-      return NextResponse.json(
-        { error: "Title must be 200 characters or less" },
-        { status: 400, headers: corsHeaders }
+      return apiErrorResponse(
+        "bad_request",
+        "Title must be 200 characters or less",
+        corsHeaders
       );
     }
 
-    if (idea && idea.length > 10000) {
-      return NextResponse.json(
-        { error: "Idea must be 10,000 characters or less" },
-        { status: 400, headers: corsHeaders }
+    if (idea !== undefined && (typeof idea !== "string" || idea.length > 10000)) {
+      return apiErrorResponse(
+        "bad_request",
+        "Idea must be a string of 10,000 characters or less",
+        corsHeaders
       );
     }
 
-    if (source_url && source_url.length > 2000) {
-      return NextResponse.json(
-        { error: "Source URL must be 2,000 characters or less" },
-        { status: 400, headers: corsHeaders }
+    let safeSourceUrl: string | undefined;
+    if (source_url !== undefined && source_url !== null && source_url !== "") {
+      if (typeof source_url !== "string" || source_url.length > 2000) {
+        return apiErrorResponse(
+          "bad_request",
+          "Source URL must be a string of 2,000 characters or less",
+          corsHeaders
+        );
+      }
+      const sanitized = sanitizeSafeHref(source_url);
+      if (!sanitized || (!sanitized.startsWith("https://") && !sanitized.startsWith("http://"))) {
+        return apiErrorResponse(
+          "bad_request",
+          "Source URL must be a valid http(s) URL",
+          corsHeaders
+        );
+      }
+      safeSourceUrl = sanitized;
+    }
+
+    if (
+      source_title !== undefined &&
+      (typeof source_title !== "string" || source_title.length > 500)
+    ) {
+      return apiErrorResponse(
+        "bad_request",
+        "Source title must be a string of 500 characters or less",
+        corsHeaders
       );
     }
 
-    if (tags && tags.length > 10) {
-      return NextResponse.json(
-        { error: "Maximum 10 tags allowed" },
-        { status: 400, headers: corsHeaders }
+    if (
+      selected_text !== undefined &&
+      (typeof selected_text !== "string" || selected_text.length > 10000)
+    ) {
+      return apiErrorResponse(
+        "bad_request",
+        "Selected text must be a string of 10,000 characters or less",
+        corsHeaders
       );
     }
 
-    // Determine source type from metadata or default to "api"
+    let safeTags: string[] | undefined;
+    if (tags !== undefined) {
+      if (
+        !Array.isArray(tags) ||
+        tags.length > 10 ||
+        !tags.every((t) => typeof t === "string" && t.length <= 64)
+      ) {
+        return apiErrorResponse(
+          "bad_request",
+          "Maximum 10 string tags (<= 64 chars each) allowed",
+          corsHeaders
+        );
+      }
+      safeTags = tags;
+    }
+
+    const safeMetadata =
+      metadata && typeof metadata === "object" && !Array.isArray(metadata)
+        ? (metadata as Record<string, unknown>)
+        : undefined;
+
+    const requestedSourceType = safeMetadata?.source_type;
     const sourceType: CaptureSourceType =
-      (metadata?.source_type as CaptureSourceType) || "api";
+      typeof requestedSourceType === "string" &&
+      ALLOWED_SOURCE_TYPES.has(requestedSourceType as CaptureSourceType)
+        ? (requestedSourceType as CaptureSourceType)
+        : "api";
 
-    if (create_project) {
-      // Create directly as a project
+    if (create_project === true) {
       const result = await createCaptureAsProject(validation.userId, {
         title: title.trim(),
         idea,
-        sourceUrl: source_url,
+        sourceUrl: safeSourceUrl,
         sourceTitle: source_title,
         selectedText: selected_text,
         sourceType,
-        tags,
-        metadata,
+        tags: safeTags,
+        metadata: safeMetadata,
       });
 
-      // Build project URL - use the request URL origin (the actual server), not the Origin header (requester)
       const requestUrl = new URL(req.url);
-      const baseUrl = process.env.NEXT_PUBLIC_APP_URL || `${requestUrl.protocol}//${requestUrl.host}`;
+      const baseUrl =
+        process.env.NEXT_PUBLIC_APP_URL ||
+        `${requestUrl.protocol}//${requestUrl.host}`;
       const projectUrl = `${baseUrl}/projects/${result.localId}/request`;
 
       return NextResponse.json(
@@ -162,37 +198,32 @@ export async function POST(req: NextRequest) {
         },
         { headers: corsHeaders }
       );
-    } else {
-      // Create as inbox capture
-      const capture = await createCapture({
-        clerk_user_id: validation.userId,
-        title: title.trim(),
-        idea: idea || null,
-        source_url: source_url || null,
-        source_title: source_title || null,
-        selected_text: selected_text || null,
-        source_type: sourceType,
-        tags: tags || null,
-        metadata: metadata || null,
-      });
-
-      return NextResponse.json(
-        {
-          success: true,
-          capture: {
-            id: capture.id,
-            title: capture.title,
-            created_at: capture.created_at,
-          },
-        },
-        { headers: corsHeaders }
-      );
     }
-  } catch (error) {
-    console.error("Error creating capture:", error);
+
+    const capture = await createCapture({
+      clerk_user_id: validation.userId,
+      title: title.trim(),
+      idea: idea || null,
+      source_url: safeSourceUrl || null,
+      source_title: source_title || null,
+      selected_text: selected_text || null,
+      source_type: sourceType,
+      tags: safeTags || null,
+      metadata: safeMetadata || null,
+    });
+
     return NextResponse.json(
-      { error: "Failed to create capture" },
-      { status: 500, headers: corsHeaders }
+      {
+        success: true,
+        capture: {
+          id: capture.id,
+          title: capture.title,
+          created_at: capture.created_at,
+        },
+      },
+      { headers: corsHeaders }
     );
+  } catch (error) {
+    return toApiErrorResponse(error, "Failed to create capture", corsHeaders);
   }
 }

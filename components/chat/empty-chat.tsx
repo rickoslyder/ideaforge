@@ -77,7 +77,7 @@ export function EmptyChat({ phase, projectName }: EmptyChatProps) {
               key={index}
               className="text-left px-4 py-3 rounded-lg border bg-card hover:bg-muted transition-colors text-sm"
             >
-              "{suggestion}"
+              &ldquo;{suggestion}&rdquo;
             </button>
           ))}
         </div>

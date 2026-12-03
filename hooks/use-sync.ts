@@ -1,9 +1,26 @@
 "use client";
 
-import { useCallback } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import { useSyncStore } from "@/stores/sync-store";
-import { getQueuedChanges, getRetryableChanges, clearQueue } from "@/lib/sync/queue";
-import { canPush } from "@/lib/sync/push";
+import {
+  claimPendingChanges,
+  clearQueue,
+  getPendingCount,
+  reconcilePushResults,
+  recoverStuckSyncingItems,
+  releaseClaimedChanges,
+  type PushOutcomeItem,
+} from "@/lib/sync/queue";
+import { canPush, getActiveSyncFlight, runSharedSyncFlight } from "@/lib/sync/network";
+import {
+  applyPulledEntitiesToLocalDb,
+  buildLocalPullPayload,
+  type LocalSyncTables,
+} from "@/lib/sync/local-bridge";
+import { getDb } from "@/lib/local-db/client";
+import type { LocalProject, LocalMessage } from "@/lib/local-db/schema";
+import type { Project, Message } from "@/lib/db/types";
+import { SYNC_ENGINE_TO_UI_STATE } from "@/lib/state/sync-machine";
 
 export function useSync() {
   const {
@@ -23,96 +40,189 @@ export function useSync() {
     reset,
   } = useSyncStore();
 
+  const abortControllerRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+    };
+  }, []);
+
   const refreshPendingCount = useCallback(() => {
-    const count = getQueuedChanges().length;
-    setPendingChanges(count);
+    setPendingChanges(getPendingCount());
   }, [setPendingChanges]);
 
   const triggerSync = useCallback(async () => {
-    if (!canPush() || syncState === "syncing") return;
+    if (!canPush() || getActiveSyncFlight()) return;
 
-    setSyncState("syncing");
-    setError(null);
+    return runSharedSyncFlight(async () => {
+      setSyncState(SYNC_ENGINE_TO_UI_STATE.pushing);
+      setError(null);
 
-    try {
-      const changes = getRetryableChanges();
-
+      recoverStuckSyncingItems();
+      const { changes, claimedRevisions } = claimPendingChanges();
       if (changes.length === 0) {
-        setSyncState("idle");
+        setSyncState(SYNC_ENGINE_TO_UI_STATE.idle);
         return;
       }
 
-      const response = await fetch("/api/sync/push", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ changes }),
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+
+      try {
+        const response = await fetch("/api/sync/push", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ changes }),
+          signal: controller.signal,
+        });
+
+        if (!response.ok) {
+          throw new Error(`Sync failed: HTTP ${response.status}`);
+        }
+
+        const result = (await response.json()) as {
+          failed?: number;
+          results?: PushOutcomeItem[];
+        };
+        reconcilePushResults(
+          Array.isArray(result.results) ? result.results : [],
+          claimedRevisions
+        );
+
+        if ((result.failed ?? 0) > 0) {
+          setError(`${result.failed} changes failed to sync`);
+          setSyncState(SYNC_ENGINE_TO_UI_STATE.error);
+        } else {
+          setSyncState(SYNC_ENGINE_TO_UI_STATE.idle);
+          setLastSyncedAt(new Date().toISOString());
+        }
+
+        refreshPendingCount();
+      } catch (err) {
+        if (err instanceof Error && err.name === "AbortError") {
+          releaseClaimedChanges(claimedRevisions);
+          setSyncState(SYNC_ENGINE_TO_UI_STATE.idle);
+          refreshPendingCount();
+          return;
+        }
+        const message = err instanceof Error ? err.message : "Sync failed";
+        releaseClaimedChanges(claimedRevisions, message);
+        setError(message);
+        setSyncState(SYNC_ENGINE_TO_UI_STATE.error);
+        refreshPendingCount();
+      } finally {
+        if (abortControllerRef.current === controller) {
+          abortControllerRef.current = null;
+        }
+      }
+    });
+  }, [setSyncState, setError, setLastSyncedAt, refreshPendingCount]);
+
+  const pullFromRemote = useCallback(
+    async (fullSync = false) => {
+      if (!isOnline || getActiveSyncFlight()) return;
+
+      return runSharedSyncFlight(async () => {
+        setSyncState(SYNC_ENGINE_TO_UI_STATE.pulling);
+        setError(null);
+
+        const controller = new AbortController();
+        abortControllerRef.current = controller;
+
+        try {
+          let localDb: LocalSyncTables | null = null;
+          let localProjects: LocalProject[] = [];
+          let localMessages: LocalMessage[] = [];
+
+          try {
+            localDb = getDb();
+            [localProjects, localMessages] = await Promise.all([
+              localDb.projects.toArray(),
+              localDb.messages.toArray(),
+            ]);
+          } catch {
+            localDb = null;
+          }
+
+          const localData = buildLocalPullPayload(localProjects, localMessages);
+
+          const response = await fetch("/api/sync/pull", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              lastSyncedAt: fullSync ? null : lastSyncedAt,
+              fullSync,
+              localData,
+            }),
+            signal: controller.signal,
+          });
+
+          if (!response.ok) {
+            throw new Error(`Pull failed: ${response.statusText || response.status}`);
+          }
+
+          const result = (await response.json()) as {
+            projects?: Project[];
+            messages?: Message[];
+            conflicts?: Parameters<typeof addConflict>[0][];
+            lastSyncedAt?: string;
+          };
+
+          if (localDb) {
+            const pulledProjects = Array.isArray(result.projects) ? result.projects : [];
+            const pulledMessages = Array.isArray(result.messages) ? result.messages : [];
+            if (pulledProjects.length > 0 || pulledMessages.length > 0) {
+              await applyPulledEntitiesToLocalDb(
+                localDb,
+                localProjects,
+                localMessages,
+                pulledProjects,
+                pulledMessages
+              );
+            }
+          }
+
+          for (const conflict of result.conflicts || []) {
+            addConflict(conflict);
+          }
+
+          if (result.lastSyncedAt) {
+            setLastSyncedAt(result.lastSyncedAt);
+          }
+          setSyncState(
+            (result.conflicts?.length ?? 0) > 0
+              ? SYNC_ENGINE_TO_UI_STATE.resolving
+              : SYNC_ENGINE_TO_UI_STATE.idle
+          );
+        } catch (err) {
+          if (err instanceof Error && err.name === "AbortError") {
+            setSyncState(SYNC_ENGINE_TO_UI_STATE.idle);
+            return;
+          }
+          const message = err instanceof Error ? err.message : "Pull failed";
+          setError(message);
+          setSyncState(SYNC_ENGINE_TO_UI_STATE.error);
+        } finally {
+          if (abortControllerRef.current === controller) {
+            abortControllerRef.current = null;
+          }
+        }
       });
+    },
+    [isOnline, lastSyncedAt, setSyncState, setError, setLastSyncedAt, addConflict]
+  );
 
-      if (!response.ok) {
-        throw new Error(`Sync failed: ${response.statusText}`);
+  const resolveConflict = useCallback(
+    (conflictId: string) => {
+      removeConflict(conflictId);
+      if (conflicts.length <= 1) {
+        setSyncState(SYNC_ENGINE_TO_UI_STATE.idle);
       }
-
-      const result = await response.json();
-
-      if (result.failed > 0) {
-        setError(`${result.failed} changes failed to sync`);
-        setSyncState("error");
-      } else {
-        setSyncState("idle");
-        setLastSyncedAt(new Date().toISOString());
-      }
-
-      refreshPendingCount();
-    } catch (err) {
-      const message = err instanceof Error ? err.message : "Sync failed";
-      setError(message);
-      setSyncState("error");
-    }
-  }, [syncState, setSyncState, setError, setLastSyncedAt, refreshPendingCount]);
-
-  const pullFromRemote = useCallback(async (fullSync = false) => {
-    if (!isOnline || syncState === "syncing") return;
-
-    setSyncState("syncing");
-    setError(null);
-
-    try {
-      const response = await fetch("/api/sync/pull", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          lastSyncedAt: fullSync ? null : lastSyncedAt,
-          fullSync,
-          localData: { projects: {}, messages: {} },
-        }),
-      });
-
-      if (!response.ok) {
-        throw new Error(`Pull failed: ${response.statusText}`);
-      }
-
-      const result = await response.json();
-
-      // Handle conflicts
-      for (const conflict of result.conflicts || []) {
-        addConflict(conflict);
-      }
-
-      setLastSyncedAt(result.lastSyncedAt);
-      setSyncState(result.conflicts?.length > 0 ? "error" : "idle");
-    } catch (err) {
-      const message = err instanceof Error ? err.message : "Pull failed";
-      setError(message);
-      setSyncState("error");
-    }
-  }, [isOnline, syncState, lastSyncedAt, setSyncState, setError, setLastSyncedAt, addConflict]);
-
-  const resolveConflict = useCallback((conflictId: string) => {
-    removeConflict(conflictId);
-    if (conflicts.length <= 1) {
-      setSyncState("idle");
-    }
-  }, [conflicts.length, removeConflict, setSyncState]);
+    },
+    [conflicts.length, removeConflict, setSyncState]
+  );
 
   const clearAllData = useCallback(() => {
     clearQueue();

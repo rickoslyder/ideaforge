@@ -1,38 +1,79 @@
 import { NextRequest, NextResponse } from "next/server";
+import { auth } from "@clerk/nextjs/server";
 import { extractPdfContent } from "@/lib/extraction/pdf";
 import { extractDocxContent } from "@/lib/extraction/docx";
 import { chunkContent } from "@/lib/extraction/chunker";
+import {
+  API_BODY_LIMITS,
+  FILE_EXTRACTION_POLICY,
+  resolveFileExtractionKind,
+} from "@/lib/state/security-policy";
+import {
+  apiErrorResponse,
+  readBoundedBodyBytes,
+  toApiErrorResponse,
+} from "@/lib/primitives/api-boundary";
 
-const MAX_FILE_SIZE = 10 * 1024 * 1024; // 10MB
+const MAX_MULTIPART_BYTES =
+  API_BODY_LIMITS.fileUploadBytes + API_BODY_LIMITS.multipartOverheadBytes;
 
 export async function POST(request: NextRequest) {
   try {
-    const formData = await request.formData();
-    const file = formData.get("file") as File | null;
+    const { userId } = await auth();
+    if (!userId) {
+      return apiErrorResponse("unauthorized", "Unauthorized");
+    }
 
-    if (!file) {
-      return NextResponse.json(
-        { error: "File is required" },
-        { status: 400 }
+    const contentType = request.headers.get("content-type") || "";
+    if (!contentType.toLowerCase().includes("multipart/form-data")) {
+      return apiErrorResponse(
+        "unsupported_media_type",
+        "Content-Type must be multipart/form-data"
       );
     }
 
-    if (file.size > MAX_FILE_SIZE) {
-      return NextResponse.json(
-        { error: "File size exceeds 10MB limit" },
-        { status: 400 }
+    // Stream-bound the raw multipart upload before calling formData()
+    const rawBody = await readBoundedBodyBytes(request, MAX_MULTIPART_BYTES);
+    const boundedResponse = new Response(Buffer.from(rawBody), {
+      headers: { "content-type": contentType },
+    });
+    const formData = await boundedResponse.formData();
+    const fileEntry = formData.get("file");
+
+    if (!fileEntry || !(fileEntry instanceof File)) {
+      return apiErrorResponse("bad_request", "File is required");
+    }
+
+    const kind = resolveFileExtractionKind(fileEntry.name, fileEntry.type);
+    if (!kind) {
+      return apiErrorResponse(
+        "unsupported_media_type",
+        "Unsupported file type or MIME type. Supported: PDF, DOCX, TXT, MD"
       );
     }
 
-    const buffer = Buffer.from(await file.arrayBuffer());
-    const fileName = file.name.toLowerCase();
+    const maxBytes = FILE_EXTRACTION_POLICY[kind].maxBytes;
+    if (fileEntry.size > maxBytes) {
+      return apiErrorResponse(
+        "payload_too_large",
+        "File size exceeds 10MB limit"
+      );
+    }
+
+    const buffer = Buffer.from(await fileEntry.arrayBuffer());
+    if (buffer.byteLength > maxBytes) {
+      return apiErrorResponse(
+        "payload_too_large",
+        "File size exceeds 10MB limit"
+      );
+    }
 
     let content: string | undefined;
     let pageCount: number | undefined;
     let messages: string[] | undefined;
     let error: string | undefined;
 
-    if (fileName.endsWith(".pdf")) {
+    if (kind === "pdf") {
       const result = await extractPdfContent(buffer);
       if (result.success) {
         content = result.content;
@@ -40,7 +81,7 @@ export async function POST(request: NextRequest) {
       } else {
         error = result.error;
       }
-    } else if (fileName.endsWith(".docx")) {
+    } else if (kind === "docx") {
       const result = await extractDocxContent(buffer);
       if (result.success) {
         content = result.content;
@@ -48,40 +89,30 @@ export async function POST(request: NextRequest) {
       } else {
         error = result.error;
       }
-    } else if (fileName.endsWith(".txt") || fileName.endsWith(".md")) {
-      content = buffer.toString("utf-8");
     } else {
-      return NextResponse.json(
-        { error: "Unsupported file type. Supported: PDF, DOCX, TXT, MD" },
-        { status: 400 }
-      );
+      content = buffer.toString("utf-8");
     }
 
     if (error || !content) {
-      return NextResponse.json(
-        { error: error || "Failed to extract content" },
-        { status: 422 }
+      return apiErrorResponse(
+        "unprocessable_entity",
+        error || "Failed to extract content"
       );
     }
 
-    // Chunk large content for better LLM processing
     const chunks = chunkContent(content);
 
     return NextResponse.json({
       success: true,
       content,
-      fileName: file.name,
-      fileType: fileName.split(".").pop(),
+      fileName: fileEntry.name,
+      fileType: kind,
       pageCount,
       messages,
       chunks: chunks.length > 1 ? chunks : undefined,
       characterCount: content.length,
     });
   } catch (error) {
-    console.error("File extraction error:", error);
-    return NextResponse.json(
-      { error: "Internal server error" },
-      { status: 500 }
-    );
+    return toApiErrorResponse(error, "Internal server error");
   }
 }

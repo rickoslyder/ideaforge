@@ -1,4 +1,5 @@
 import { supabase } from "../client";
+import { canTransitionProjectPhase } from "@/lib/state/workflow-stream-machine";
 import type {
   Project,
   InsertProject,
@@ -97,6 +98,16 @@ export async function updateProjectPhase(
   phase: Phase,
   content?: string
 ): Promise<Project> {
+  const existing = await getProject(projectId, userId);
+  if (!existing) {
+    throw new Error("Project not found");
+  }
+  if (!canTransitionProjectPhase(existing.current_phase, phase)) {
+    throw new Error(
+      `Invalid phase transition from ${existing.current_phase} to ${phase}`
+    );
+  }
+
   const updates: UpdateProject = {
     current_phase: phase,
   };
@@ -108,7 +119,7 @@ export async function updateProjectPhase(
     updates.spec_content = content;
   }
 
-  return updateProject(projectId, userId, updates);
+  return updateProject(existing.id, userId, updates);
 }
 
 export async function deleteProject(

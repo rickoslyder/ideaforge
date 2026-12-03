@@ -75,6 +75,19 @@ export async function deleteSnapshot(snapshotId: string): Promise<void> {
   if (error) throw error;
 }
 
+export async function deleteSnapshotForProject(
+  snapshotId: string,
+  projectId: string
+): Promise<void> {
+  const { error } = await supabase
+    .from("project_snapshots")
+    .delete()
+    .eq("id", snapshotId)
+    .eq("project_id", projectId);
+
+  if (error) throw error;
+}
+
 export async function deleteProjectSnapshots(
   projectId: string
 ): Promise<void> {

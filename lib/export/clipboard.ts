@@ -1,3 +1,7 @@
+import { sanitizeFilename } from "@/lib/primitives/url-safety";
+
+export { sanitizeFilename };
+
 export async function copyToClipboard(text: string): Promise<boolean> {
   try {
     if (navigator.clipboard && window.isSecureContext) {
@@ -38,13 +42,4 @@ export function downloadFile(content: string, filename: string, mimeType: string
 
   document.body.removeChild(link);
   URL.revokeObjectURL(url);
-}
-
-export function sanitizeFilename(name: string): string {
-  return name
-    .replace(/[^a-z0-9]/gi, "_")
-    .replace(/_+/g, "_")
-    .replace(/^_|_$/g, "")
-    .toLowerCase()
-    .slice(0, 50);
 }

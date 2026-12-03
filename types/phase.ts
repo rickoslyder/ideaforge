@@ -1,6 +1,13 @@
 import type { Phase } from "@/lib/db/types";
+import {
+  PHASE_ORDER,
+  PROJECT_PHASES,
+  canAccessProjectPhase,
+  canTransitionProjectPhase,
+} from "@/lib/state/workflow-stream-machine";
 
 export type { Phase };
+export { canTransitionProjectPhase };
 
 export interface PhaseConfig {
   id: Phase;
@@ -31,21 +38,21 @@ export const PHASE_CONFIGS: PhaseConfig[] = [
 ];
 
 export function getPhaseIndex(phase: Phase): number {
-  return PHASE_CONFIGS.findIndex((p) => p.id === phase);
+  return PHASE_ORDER[phase];
 }
 
 export function getNextPhase(phase: Phase): Phase | null {
-  const index = getPhaseIndex(phase);
-  if (index < PHASE_CONFIGS.length - 1) {
-    return PHASE_CONFIGS[index + 1].id;
+  const index = PHASE_ORDER[phase];
+  if (index < PROJECT_PHASES.length - 1) {
+    return PROJECT_PHASES[index + 1];
   }
   return null;
 }
 
 export function getPreviousPhase(phase: Phase): Phase | null {
-  const index = getPhaseIndex(phase);
+  const index = PHASE_ORDER[phase];
   if (index > 0) {
-    return PHASE_CONFIGS[index - 1].id;
+    return PROJECT_PHASES[index - 1];
   }
   return null;
 }
@@ -54,9 +61,9 @@ export function isPhaseComplete(
   currentPhase: Phase,
   checkPhase: Phase
 ): boolean {
-  return getPhaseIndex(checkPhase) < getPhaseIndex(currentPhase);
+  return PHASE_ORDER[checkPhase] < PHASE_ORDER[currentPhase];
 }
 
 export function canAccessPhase(currentPhase: Phase, targetPhase: Phase): boolean {
-  return getPhaseIndex(targetPhase) <= getPhaseIndex(currentPhase);
+  return canAccessProjectPhase(currentPhase, targetPhase);
 }

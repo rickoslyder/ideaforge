@@ -1,4 +1,23 @@
-import type { CherryPickedSection } from "@/types/comparison";
+import type { CherryPickedSection, ComparisonColumn } from "@/types/comparison";
+import {
+  canCommitComparisonMerge,
+  type StreamState,
+} from "@/lib/state/workflow-stream-machine";
+
+export function canApplyComparisonMerge(
+  sections: CherryPickedSection[],
+  columns: Record<string, ComparisonColumn>
+): boolean {
+  const modelIds = Array.from(new Set(sections.map((s) => s.modelId)));
+  const states: StreamState[] = modelIds.map((id) => {
+    const col = Object.hasOwn(columns, id) ? columns[id] : undefined;
+    if (!col) return "failed";
+    if (col.streamState) return col.streamState;
+    if (col.error) return "failed";
+    return col.isStreaming ? "streaming" : "completed";
+  });
+  return canCommitComparisonMerge(sections.length, states);
+}
 
 export interface MergeOptions {
   addSeparators?: boolean;
