@@ -82,6 +82,7 @@ export async function updateApiKey(
       .from("api_keys")
       .select("provider")
       .eq("id", apiKeyId)
+      .eq("clerk_user_id", userId)
       .single();
 
     if (existing.data) {

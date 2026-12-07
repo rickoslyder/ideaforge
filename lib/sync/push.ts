@@ -1,6 +1,6 @@
 import { supabase } from "@/lib/db/client";
+import { resolveProjectId } from "@/lib/db/queries/projects";
 import type { QueuedChange } from "./queue";
-import { removeFromQueue, markChangeRetried } from "./queue";
 import { withRetry, isRetryableError } from "./retry";
 
 export interface PushResult {
@@ -8,6 +8,7 @@ export interface PushResult {
   changeId: string;
   entityId?: string;
   error?: string;
+  retryable?: boolean;
 }
 
 export interface PushSummary {
@@ -17,7 +18,70 @@ export interface PushSummary {
   results: PushResult[];
 }
 
-// Process a single queued change
+const ALLOWED_PROJECT_FIELDS = new Set([
+  "name",
+  "initial_idea",
+  "current_phase",
+  "request_content",
+  "spec_content",
+  "spec_config",
+  "plan_content",
+  "sync_status",
+  "last_synced_at",
+]);
+
+const ALLOWED_MESSAGE_FIELDS = new Set([
+  "phase",
+  "role",
+  "content",
+  "model",
+  "provider",
+  "input_tokens",
+  "output_tokens",
+  "cost",
+  "sync_status",
+]);
+
+const ALLOWED_ATTACHMENT_FIELDS = new Set([
+  "type",
+  "name",
+  "original_filename",
+  "mime_type",
+  "size_bytes",
+  "storage_path",
+  "source_url",
+  "extracted_content",
+  "extraction_status",
+  "sync_status",
+]);
+
+function pickAllowedFields(
+  raw: unknown,
+  allowlist: ReadonlySet<string>
+): Record<string, unknown> {
+  const clean: Record<string, unknown> = {};
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return clean;
+  }
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (allowlist.has(key) && value !== undefined) {
+      clean[key] = value;
+    }
+  }
+  return clean;
+}
+
+async function getOwnedProjectIds(userId: string): Promise<string[]> {
+  const { data, error } = await supabase
+    .from("projects")
+    .select("id")
+    .eq("clerk_user_id", userId);
+
+  if (error) throw error;
+  return (data || []).map((p: { id: string }) => p.id);
+}
+
+// Process a single queued change with strict tenant ownership enforcement
 async function processChange(
   change: QueuedChange,
   userId: string
@@ -27,55 +91,72 @@ async function processChange(
       case "project":
         return await pushProject(change, userId);
       case "message":
-        return await pushMessage(change);
+        return await pushMessage(change, userId);
       case "attachment":
-        return await pushAttachment(change);
+        return await pushAttachment(change, userId);
       default:
         return {
           success: false,
           changeId: change.id,
-          error: `Unknown entity type: ${change.entityType}`,
+          error: "Unsupported entity type",
+          retryable: false,
         };
     }
   } catch (error) {
+    const retryable = isRetryableError(error);
     const errorMessage =
-      error instanceof Error ? error.message : String(error);
-
-    // Check if error is retryable
-    if (isRetryableError(error)) {
-      markChangeRetried(change.id, errorMessage);
-    }
+      error instanceof Error ? error.message : "Failed to push change";
 
     return {
       success: false,
       changeId: change.id,
       error: errorMessage,
+      retryable,
     };
   }
 }
 
-// Push project changes
+// Push project changes (strictly scoped to clerk_user_id + field allowlist)
 async function pushProject(
   change: QueuedChange,
   userId: string
 ): Promise<PushResult> {
-  const data = change.data as Record<string, unknown>;
+  const safeFields = pickAllowedFields(change.data, ALLOWED_PROJECT_FIELDS);
 
   switch (change.operation) {
     case "create": {
+      // Idempotency guard: if project with (local_id, clerk_user_id) already exists, update it
+      const existingId = await resolveProjectId(change.localId, userId);
+      if (existingId) {
+        const { data: updated, error } = await supabase
+          .from("projects")
+          .update({
+            ...safeFields,
+            sync_status: "synced",
+            updated_at: new Date().toISOString(),
+          })
+          .eq("id", existingId)
+          .eq("clerk_user_id", userId)
+          .select("id")
+          .single();
+
+        if (error) throw error;
+        return { success: true, changeId: change.id, entityId: updated.id };
+      }
+
       const { data: result, error } = await supabase
         .from("projects")
         .insert({
-          ...data,
+          ...safeFields,
           local_id: change.localId,
           clerk_user_id: userId,
+          sync_status: "synced",
         })
-        .select()
+        .select("id")
         .single();
 
       if (error) throw error;
 
-      removeFromQueue(change.id);
       return {
         success: true,
         changeId: change.id,
@@ -87,17 +168,17 @@ async function pushProject(
       const { data: result, error } = await supabase
         .from("projects")
         .update({
-          ...data,
+          ...safeFields,
+          sync_status: "synced",
           updated_at: new Date().toISOString(),
         })
         .eq("local_id", change.localId)
         .eq("clerk_user_id", userId)
-        .select()
+        .select("id")
         .single();
 
       if (error) throw error;
 
-      removeFromQueue(change.id);
       return {
         success: true,
         changeId: change.id,
@@ -114,7 +195,6 @@ async function pushProject(
 
       if (error) throw error;
 
-      removeFromQueue(change.id);
       return {
         success: true,
         changeId: change.id,
@@ -123,24 +203,74 @@ async function pushProject(
   }
 }
 
-// Push message changes
-async function pushMessage(change: QueuedChange): Promise<PushResult> {
-  const data = change.data as Record<string, unknown>;
+// Push message changes with strict parent-project tenant ownership enforcement
+async function pushMessage(
+  change: QueuedChange,
+  userId: string
+): Promise<PushResult> {
+  const raw =
+    change.data && typeof change.data === "object"
+      ? (change.data as Record<string, unknown>)
+      : {};
+  const safeFields = pickAllowedFields(raw, ALLOWED_MESSAGE_FIELDS);
 
   switch (change.operation) {
     case "create": {
+      const requestedProjectRef =
+        typeof raw.project_id === "string"
+          ? raw.project_id
+          : typeof raw.projectLocalId === "string"
+            ? raw.projectLocalId
+            : null;
+
+      if (!requestedProjectRef) {
+        return {
+          success: false,
+          changeId: change.id,
+          error: "Missing project_id for message",
+          retryable: false,
+        };
+      }
+
+      const ownedProjectId = await resolveProjectId(requestedProjectRef, userId);
+      if (!ownedProjectId) {
+        return {
+          success: false,
+          changeId: change.id,
+          error: "Unauthorized project access",
+          retryable: false,
+        };
+      }
+
+      // Idempotency guard for re-pushed message local_id within owned project
+      const { data: existingMsg } = await supabase
+        .from("messages")
+        .select("id")
+        .eq("local_id", change.localId)
+        .eq("project_id", ownedProjectId)
+        .single();
+
+      if (existingMsg) {
+        return {
+          success: true,
+          changeId: change.id,
+          entityId: existingMsg.id,
+        };
+      }
+
       const { data: result, error } = await supabase
         .from("messages")
         .insert({
-          ...data,
+          ...safeFields,
+          project_id: ownedProjectId,
           local_id: change.localId,
+          sync_status: "synced",
         })
-        .select()
+        .select("id")
         .single();
 
       if (error) throw error;
 
-      removeFromQueue(change.id);
       return {
         success: true,
         changeId: change.id,
@@ -149,19 +279,29 @@ async function pushMessage(change: QueuedChange): Promise<PushResult> {
     }
 
     case "update": {
+      const ownedProjectIds = await getOwnedProjectIds(userId);
+      if (ownedProjectIds.length === 0) {
+        return {
+          success: false,
+          changeId: change.id,
+          error: "Unauthorized message access",
+          retryable: false,
+        };
+      }
+
       const { data: result, error } = await supabase
         .from("messages")
         .update({
-          ...data,
-          updated_at: new Date().toISOString(),
+          ...safeFields,
+          sync_status: "synced",
         })
         .eq("local_id", change.localId)
-        .select()
+        .in("project_id", ownedProjectIds)
+        .select("id")
         .single();
 
       if (error) throw error;
 
-      removeFromQueue(change.id);
       return {
         success: true,
         changeId: change.id,
@@ -170,14 +310,24 @@ async function pushMessage(change: QueuedChange): Promise<PushResult> {
     }
 
     case "delete": {
+      const ownedProjectIds = await getOwnedProjectIds(userId);
+      if (ownedProjectIds.length === 0) {
+        return {
+          success: false,
+          changeId: change.id,
+          error: "Unauthorized message access",
+          retryable: false,
+        };
+      }
+
       const { error } = await supabase
         .from("messages")
         .delete()
-        .eq("local_id", change.localId);
+        .eq("local_id", change.localId)
+        .in("project_id", ownedProjectIds);
 
       if (error) throw error;
 
-      removeFromQueue(change.id);
       return {
         success: true,
         changeId: change.id,
@@ -186,24 +336,73 @@ async function pushMessage(change: QueuedChange): Promise<PushResult> {
   }
 }
 
-// Push attachment changes
-async function pushAttachment(change: QueuedChange): Promise<PushResult> {
-  const data = change.data as Record<string, unknown>;
+// Push attachment changes with strict parent-project tenant ownership enforcement
+async function pushAttachment(
+  change: QueuedChange,
+  userId: string
+): Promise<PushResult> {
+  const raw =
+    change.data && typeof change.data === "object"
+      ? (change.data as Record<string, unknown>)
+      : {};
+  const safeFields = pickAllowedFields(raw, ALLOWED_ATTACHMENT_FIELDS);
 
   switch (change.operation) {
     case "create": {
+      const requestedProjectRef =
+        typeof raw.project_id === "string"
+          ? raw.project_id
+          : typeof raw.projectLocalId === "string"
+            ? raw.projectLocalId
+            : null;
+
+      if (!requestedProjectRef) {
+        return {
+          success: false,
+          changeId: change.id,
+          error: "Missing project_id for attachment",
+          retryable: false,
+        };
+      }
+
+      const ownedProjectId = await resolveProjectId(requestedProjectRef, userId);
+      if (!ownedProjectId) {
+        return {
+          success: false,
+          changeId: change.id,
+          error: "Unauthorized project access",
+          retryable: false,
+        };
+      }
+
+      const { data: existingAtt } = await supabase
+        .from("attachments")
+        .select("id")
+        .eq("local_id", change.localId)
+        .eq("project_id", ownedProjectId)
+        .single();
+
+      if (existingAtt) {
+        return {
+          success: true,
+          changeId: change.id,
+          entityId: existingAtt.id,
+        };
+      }
+
       const { data: result, error } = await supabase
         .from("attachments")
         .insert({
-          ...data,
+          ...safeFields,
+          project_id: ownedProjectId,
           local_id: change.localId,
+          sync_status: "synced",
         })
-        .select()
+        .select("id")
         .single();
 
       if (error) throw error;
 
-      removeFromQueue(change.id);
       return {
         success: true,
         changeId: change.id,
@@ -212,19 +411,29 @@ async function pushAttachment(change: QueuedChange): Promise<PushResult> {
     }
 
     case "update": {
+      const ownedProjectIds = await getOwnedProjectIds(userId);
+      if (ownedProjectIds.length === 0) {
+        return {
+          success: false,
+          changeId: change.id,
+          error: "Unauthorized attachment access",
+          retryable: false,
+        };
+      }
+
       const { data: result, error } = await supabase
         .from("attachments")
         .update({
-          ...data,
-          updated_at: new Date().toISOString(),
+          ...safeFields,
+          sync_status: "synced",
         })
         .eq("local_id", change.localId)
-        .select()
+        .in("project_id", ownedProjectIds)
+        .select("id")
         .single();
 
       if (error) throw error;
 
-      removeFromQueue(change.id);
       return {
         success: true,
         changeId: change.id,
@@ -233,14 +442,24 @@ async function pushAttachment(change: QueuedChange): Promise<PushResult> {
     }
 
     case "delete": {
+      const ownedProjectIds = await getOwnedProjectIds(userId);
+      if (ownedProjectIds.length === 0) {
+        return {
+          success: false,
+          changeId: change.id,
+          error: "Unauthorized attachment access",
+          retryable: false,
+        };
+      }
+
       const { error } = await supabase
         .from("attachments")
         .delete()
-        .eq("local_id", change.localId);
+        .eq("local_id", change.localId)
+        .in("project_id", ownedProjectIds);
 
       if (error) throw error;
 
-      removeFromQueue(change.id);
       return {
         success: true,
         changeId: change.id,
@@ -249,28 +468,28 @@ async function pushAttachment(change: QueuedChange): Promise<PushResult> {
   }
 }
 
-// Push all queued changes
+// Push all queued changes in order
 export async function pushChanges(
   changes: QueuedChange[],
   userId: string
 ): Promise<PushSummary> {
   const results: PushResult[] = [];
 
-  // Process changes in order (maintain consistency)
   for (const change of changes) {
     const result = await withRetry(
       () => processChange(change, userId),
-      { maxRetries: 1 } // Single retry during push, queue handles long-term retries
+      { maxRetries: 1 }
     ).catch((error) => ({
       success: false,
       changeId: change.id,
-      error: error instanceof Error ? error.message : String(error),
+      error: error instanceof Error ? error.message : "Failed to push change",
+      retryable: isRetryableError(error),
     }));
 
     results.push(result);
 
-    // Stop on critical errors
-    if (!result.success && result.error?.includes("unauthorized")) {
+    // Stop batch on authorization errors
+    if (!result.success && result.error?.toLowerCase().includes("unauthorized")) {
       break;
     }
   }

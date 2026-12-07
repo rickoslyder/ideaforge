@@ -36,6 +36,7 @@ import { Badge } from "@/components/ui/badge";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useCaptures, type ConvertedCapture } from "@/hooks/use-captures";
 import type { QuickCapture } from "@/lib/db/types";
+import { sanitizeSafeHref } from "@/lib/primitives/url-safety";
 
 function formatDate(dateString: string): string {
   const date = new Date(dateString);
@@ -123,9 +124,9 @@ function InboxCaptureCard({
             </p>
           </div>
         )}
-        {capture.source_url && (
+        {capture.source_url && sanitizeSafeHref(capture.source_url) && (
           <a
-            href={capture.source_url}
+            href={sanitizeSafeHref(capture.source_url) ?? undefined}
             target="_blank"
             rel="noopener noreferrer"
             className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
@@ -191,9 +192,9 @@ function ConvertedCaptureCard({ capture }: { capture: ConvertedCapture }) {
             {capture.idea}
           </p>
         )}
-        {capture.source_url && (
+        {capture.source_url && sanitizeSafeHref(capture.source_url) && (
           <a
-            href={capture.source_url}
+            href={sanitizeSafeHref(capture.source_url) ?? undefined}
             target="_blank"
             rel="noopener noreferrer"
             className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"

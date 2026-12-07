@@ -3,7 +3,7 @@ import type { ProjectDetail } from "@/types/project";
 import type { Phase } from "@/lib/db/types";
 import { exportPhaseToMarkdown } from "./markdown";
 import { exportPhaseToJson } from "./json";
-import { sanitizeFilename } from "./clipboard";
+import { sanitizeFilename, sanitizeZipEntryPath } from "@/lib/primitives/url-safety";
 
 export type ZipExportFormat = "markdown" | "json";
 
@@ -97,29 +97,20 @@ export async function exportToZip(
   format: ZipExportFormat = "markdown"
 ): Promise<Blob> {
   const zip = new JSZip();
-  const baseFilename = sanitizeFilename(project.name);
+  const baseFilename = sanitizeFilename(project.name, "project");
 
-  // Create a folder for the project
-  const folder = zip.folder(baseFilename);
-  if (!folder) {
-    throw new Error("Failed to create ZIP folder");
+  const files: ZipFile[] = [
+    getReadmeFile(project),
+    getMetadataFile(project),
+    ...getPhaseFiles(project, format),
+  ];
+
+  // Sanitize every archive entry path against Zip-Slip traversal
+  for (const file of files) {
+    const safePath = sanitizeZipEntryPath(`${baseFilename}/${file.name}`);
+    zip.file(safePath, file.content);
   }
 
-  // Add README
-  const readme = getReadmeFile(project);
-  folder.file(readme.name, readme.content);
-
-  // Add metadata
-  const metadata = getMetadataFile(project);
-  folder.file(metadata.name, metadata.content);
-
-  // Add phase files
-  const phaseFiles = getPhaseFiles(project, format);
-  for (const file of phaseFiles) {
-    folder.file(file.name, file.content);
-  }
-
-  // Generate the ZIP
   return zip.generateAsync({ type: "blob" });
 }
 
@@ -128,7 +119,7 @@ export async function downloadZip(
   format: ZipExportFormat = "markdown"
 ): Promise<void> {
   const blob = await exportToZip(project, format);
-  const filename = `${sanitizeFilename(project.name)}_export.zip`;
+  const filename = `${sanitizeFilename(project.name, "project")}_export.zip`;
 
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");

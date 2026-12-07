@@ -4,6 +4,7 @@ import {
   generateToken,
   getTokenPrefix,
   hashToken,
+  timingSafeEqualStrings,
   type TokenValidation,
 } from "@/lib/auth/api-token";
 
@@ -77,7 +78,7 @@ export async function validateToken(token: string): Promise<TokenValidation> {
 
   const { data, error } = await supabase
     .from("api_tokens")
-    .select("id, clerk_user_id, scopes, expires_at, revoked_at")
+    .select("id, clerk_user_id, scopes, expires_at, revoked_at, token_hash")
     .eq("token_hash", tokenHash)
     .single();
 
@@ -85,6 +86,10 @@ export async function validateToken(token: string): Promise<TokenValidation> {
     return { valid: false, error: "Invalid token" };
   }
   if (error) throw error;
+
+  if (!data.token_hash || !timingSafeEqualStrings(data.token_hash, tokenHash)) {
+    return { valid: false, error: "Invalid token" };
+  }
 
   if (data.revoked_at) {
     return { valid: false, error: "Token has been revoked" };

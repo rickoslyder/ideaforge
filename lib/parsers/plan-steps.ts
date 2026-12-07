@@ -22,21 +22,29 @@ export function parsePlanFromJson(text: string): PlanStep[] | null {
   const jsonText = jsonMatch ? jsonMatch[1] : text;
 
   const parsed = tryParseJson<ParsedPlan>(jsonText);
-  if (!parsed || !parsed.steps) return null;
+  if (!parsed || !Array.isArray(parsed.steps)) return null;
 
-  return parsed.steps.map((step, index) => ({
-    id: nanoid(),
-    order: index,
-    title: step.title,
-    description: step.description,
-    tasks: step.tasks.map((task) => ({
+  return parsed.steps
+    .filter((step): step is ParsedStep => !!step && typeof step === "object" && typeof step.title === "string")
+    .map((step, index) => ({
       id: nanoid(),
-      title: task,
-      completed: false,
-    })),
-    dependencies: step.dependencies,
-    category: normalizeCategory(step.category),
-  }));
+      order: index,
+      title: step.title,
+      description: typeof step.description === "string" ? step.description : "",
+      tasks: Array.isArray(step.tasks)
+        ? step.tasks
+            .filter((t): t is string => typeof t === "string")
+            .map((task) => ({
+              id: nanoid(),
+              title: task,
+              completed: false,
+            }))
+        : [],
+      dependencies: Array.isArray(step.dependencies)
+        ? step.dependencies.filter((d): d is string => typeof d === "string")
+        : undefined,
+      category: normalizeCategory(typeof step.category === "string" ? step.category : undefined),
+    }));
 }
 
 // Parse plan from markdown format

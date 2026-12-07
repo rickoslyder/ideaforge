@@ -1,3 +1,5 @@
+import { stripPrototypeKeys } from "@/lib/primitives/url-safety";
+
 // Retry and repair utilities for handling LLM response issues
 
 export interface RetryConfig {
@@ -32,7 +34,6 @@ export async function withRetry<T>(
     } catch (error) {
       lastError = error instanceof Error ? error : new Error(String(error));
 
-      // Don't retry on certain errors
       if (isNonRetryableError(lastError)) {
         throw lastError;
       }
@@ -50,12 +51,10 @@ export async function withRetry<T>(
 function isNonRetryableError(error: Error): boolean {
   const message = error.message.toLowerCase();
 
-  // Don't retry authentication errors
   if (message.includes("unauthorized") || message.includes("invalid api key")) {
     return true;
   }
 
-  // Don't retry validation errors
   if (message.includes("invalid") || message.includes("required")) {
     return true;
   }
@@ -67,7 +66,7 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-// Attempt to repair malformed JSON responses
+// Attempt to repair malformed JSON responses (bounded, non-recursive)
 export function repairJson(text: string): string {
   let repaired = text.trim();
 
@@ -76,11 +75,10 @@ export function repairJson(text: string): string {
 
   // Try to find JSON object or array start
   const startMatch = repaired.match(/[\[{]/);
-  if (startMatch) {
+  if (startMatch && startMatch.index !== undefined) {
     repaired = repaired.slice(startMatch.index);
   }
 
-  // Fix common issues
   // Trailing commas before closing brackets
   repaired = repaired.replace(/,(\s*[}\]])/g, "$1");
 
@@ -90,71 +88,62 @@ export function repairJson(text: string): string {
     '$1"$2"$3'
   );
 
-  // Handle truncated JSON by attempting to close open structures
+  // Handle truncated JSON iteratively without recursion
   repaired = attemptToCloseTruncatedJson(repaired);
 
   return repaired;
 }
 
-// Attempt to close truncated JSON by adding missing closing brackets
-function attemptToCloseTruncatedJson(text: string): string {
-  // Count open and close brackets
-  let openBraces = 0;
-  let openBrackets = 0;
+// Close truncated JSON safely using a single-pass stack (guaranteed linear time)
+function attemptToCloseTruncatedJson(input: string): string {
+  const stack: Array<"}" | "]"> = [];
   let inString = false;
   let escape = false;
 
-  for (const char of text) {
+  for (let i = 0; i < input.length; i++) {
+    const char = input[i];
     if (escape) {
       escape = false;
       continue;
     }
-    if (char === "\\") {
-      escape = true;
+    if (inString) {
+      if (char === "\\") {
+        escape = true;
+      } else if (char === '"') {
+        inString = false;
+      }
       continue;
     }
+
     if (char === '"') {
-      inString = !inString;
-      continue;
-    }
-    if (inString) continue;
-
-    if (char === "{") openBraces++;
-    if (char === "}") openBraces--;
-    if (char === "[") openBrackets++;
-    if (char === "]") openBrackets--;
-  }
-
-  // If we're in a string, try to close it
-  if (inString) {
-    // Find a good place to cut - last complete-looking value
-    const lastQuote = text.lastIndexOf('"');
-    if (lastQuote > 0) {
-      // Check if this looks like a complete value
-      const afterQuote = text.slice(lastQuote + 1).trim();
-      if (!afterQuote || afterQuote.startsWith(",") || afterQuote.startsWith("]") || afterQuote.startsWith("}")) {
-        // Already closed
-      } else {
-        // Try to close the string
-        text = text.slice(0, lastQuote + 1);
-        // Recount brackets
-        return attemptToCloseTruncatedJson(text);
+      inString = true;
+    } else if (char === "{") {
+      stack.push("}");
+    } else if (char === "[") {
+      stack.push("]");
+    } else if (char === "}" || char === "]") {
+      if (stack.length > 0 && stack[stack.length - 1] === char) {
+        stack.pop();
       }
     }
   }
 
-  // Remove trailing incomplete elements (like trailing commas or partial values)
-  text = text.replace(/,\s*$/, "");
-  text = text.replace(/:\s*$/, ': null');
-  text = text.replace(/:\s*"[^"]*$/, ': ""');
-
-  // Add missing closing brackets
-  let result = text;
-  for (let i = 0; i < openBrackets; i++) {
-    result += "]";
+  let result = input;
+  if (inString) {
+    if (escape) {
+      // Remove dangling trailing escape before closing quote
+      result = result.slice(0, -1);
+    }
+    result += '"';
   }
-  for (let i = 0; i < openBraces; i++) {
-    result += "}";
+
+  // Clean trailing partial key/colon/comma outside strings
+  result = result.replace(/,\s*$/, "");
+  result = result.replace(/:\s*$/, ": null");
+
+  // Close open structures in exact LIFO nesting order
+  while (stack.length > 0) {
+    result += stack.pop();
   }
 
   return result;
@@ -162,11 +151,10 @@ function attemptToCloseTruncatedJson(text: string): string {
 
 export function tryParseJson<T>(text: string): T | null {
   try {
-    return JSON.parse(text) as T;
+    return stripPrototypeKeys(JSON.parse(text)) as T;
   } catch {
-    // Try repaired version
     try {
-      return JSON.parse(repairJson(text)) as T;
+      return stripPrototypeKeys(JSON.parse(repairJson(text))) as T;
     } catch {
       return null;
     }

@@ -6,18 +6,26 @@ import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
-import { mergeSections, validateMerge } from "@/lib/utils/merge-sections";
-import type { CherryPickedSection } from "@/types/comparison";
+import {
+  canApplyComparisonMerge,
+  mergeSections,
+  validateMerge,
+} from "@/lib/utils/merge-sections";
+import type { CherryPickedSection, ComparisonColumn } from "@/types/comparison";
 import { useState } from "react";
 
 interface MergePreviewProps {
   sections: CherryPickedSection[];
+  columns?: Record<string, ComparisonColumn>;
+  canApply?: boolean;
   onApply?: (content: string) => void;
   className?: string;
 }
 
 export function MergePreview({
   sections,
+  columns,
+  canApply,
   onApply,
   className,
 }: MergePreviewProps) {
@@ -33,6 +41,14 @@ export function MergePreview({
     [sections]
   );
 
+  const isMergeAllowed = useMemo(() => {
+    if (canApply === false) return false;
+    if (columns) {
+      return canApplyComparisonMerge(sections, columns);
+    }
+    return canApply ?? sections.length > 0;
+  }, [canApply, columns, sections]);
+
   const handleCopy = async () => {
     await navigator.clipboard.writeText(mergedContent);
     setCopied(true);
@@ -40,6 +56,7 @@ export function MergePreview({
   };
 
   const handleApply = () => {
+    if (!isMergeAllowed) return;
     if (onApply) {
       onApply(mergedContent);
     }
@@ -87,6 +104,12 @@ export function MergePreview({
                 variant="default"
                 size="sm"
                 onClick={handleApply}
+                disabled={!isMergeAllowed}
+                title={
+                  isMergeAllowed
+                    ? "Apply merged content"
+                    : "Wait for all selected columns to finish cleanly before applying"
+                }
                 className="h-8"
               >
                 Apply

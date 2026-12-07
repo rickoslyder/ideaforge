@@ -32,6 +32,7 @@ export function CherryPickPanel({
     removeCherryPick,
     clearCherryPicks,
     reorderCherryPicks,
+    canCommitMerge,
   } = useComparison();
 
   // Parse all columns into sections
@@ -47,8 +48,9 @@ export function CherryPickPanel({
   }, [models, columns]);
 
   const isSectionSelected = (modelId: string, sectionId: string) => {
+    const key = `${modelId}-${sectionId}`;
     return cherryPickedSections.some(
-      (s) => s.modelId === modelId && s.sectionId === sectionId
+      (s) => s.modelId === modelId && (s.sectionId === key || s.sectionId === sectionId)
     );
   };
 
@@ -166,6 +168,8 @@ export function CherryPickPanel({
       {/* Merge preview */}
       <MergePreview
         sections={cherryPickedSections}
+        columns={columns}
+        canApply={canCommitMerge()}
         onApply={onApplyMerge}
       />
     </div>

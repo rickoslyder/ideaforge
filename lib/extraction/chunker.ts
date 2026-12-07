@@ -19,10 +19,17 @@ export function chunkContent(
   content: string,
   options: Partial<ChunkOptions> = {}
 ): ContentChunk[] {
-  const opts = { ...DEFAULT_OPTIONS, ...options };
-  const chunks: ContentChunk[] = [];
+  const rawMax = options.maxChunkSize ?? DEFAULT_OPTIONS.maxChunkSize;
+  const maxChunkSize =
+    Number.isFinite(rawMax) && rawMax >= 1 ? Math.floor(rawMax) : DEFAULT_OPTIONS.maxChunkSize;
 
-  if (content.length <= opts.maxChunkSize) {
+  const rawOverlap = options.overlap ?? DEFAULT_OPTIONS.overlap;
+  const boundedOverlap =
+    Number.isFinite(rawOverlap) && rawOverlap > 0
+      ? Math.min(Math.floor(rawOverlap), Math.max(0, maxChunkSize - 1))
+      : 0;
+
+  if (content.length <= maxChunkSize) {
     return [
       {
         content,
@@ -33,18 +40,19 @@ export function chunkContent(
     ];
   }
 
+  const chunks: ContentChunk[] = [];
   let start = 0;
   let index = 0;
 
   while (start < content.length) {
-    let end = Math.min(start + opts.maxChunkSize, content.length);
+    let end = Math.min(start + maxChunkSize, content.length);
 
     // Try to break at a sentence or paragraph boundary
     if (end < content.length) {
       const breakPoints = ["\n\n", ".\n", ". ", "\n"];
       for (const bp of breakPoints) {
         const lastBreak = content.lastIndexOf(bp, end);
-        if (lastBreak > start + opts.maxChunkSize / 2) {
+        if (lastBreak > start + maxChunkSize / 2) {
           end = lastBreak + bp.length;
           break;
         }
@@ -58,8 +66,14 @@ export function chunkContent(
       end,
     });
 
-    start = end - opts.overlap;
-    if (start >= content.length) break;
+    // Terminate cleanly once the tail of the content has been covered
+    if (end >= content.length) {
+      break;
+    }
+
+    // Guarantee strict forward progress on every iteration
+    const nextStart = end - boundedOverlap;
+    start = nextStart > start ? nextStart : end;
     index++;
   }
 
@@ -67,6 +81,9 @@ export function chunkContent(
 }
 
 export function summarizeChunks(chunks: ContentChunk[]): string {
+  if (chunks.length === 0) {
+    return "";
+  }
   if (chunks.length === 1) {
     return chunks[0].content;
   }

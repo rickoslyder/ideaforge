@@ -3,54 +3,57 @@ import { headers } from "next/headers";
 import { NextResponse } from "next/server";
 import { supabase } from "@/lib/db/client";
 import type { WebhookEvent } from "@clerk/nextjs/server";
+import { API_BODY_LIMITS } from "@/lib/state/security-policy";
+import {
+  apiErrorResponse,
+  readBoundedText,
+  toApiErrorResponse,
+} from "@/lib/primitives/api-boundary";
 
 export async function POST(request: Request) {
   const WEBHOOK_SECRET = process.env.CLERK_WEBHOOK_SECRET;
 
   if (!WEBHOOK_SECRET) {
     console.error("Missing CLERK_WEBHOOK_SECRET");
-    return NextResponse.json(
-      { error: "Server configuration error" },
-      { status: 500 }
-    );
+    return apiErrorResponse("internal_error", "Server configuration error");
   }
 
-  // Get the headers
+  // Get Svix headers
   const headerPayload = await headers();
   const svix_id = headerPayload.get("svix-id");
   const svix_timestamp = headerPayload.get("svix-timestamp");
   const svix_signature = headerPayload.get("svix-signature");
 
   if (!svix_id || !svix_timestamp || !svix_signature) {
-    return NextResponse.json(
-      { error: "Missing svix headers" },
-      { status: 400 }
-    );
+    return apiErrorResponse("bad_request", "Missing svix headers");
   }
 
-  // Get the body
-  const payload = await request.json();
-  const body = JSON.stringify(payload);
+  // Read exact raw body bytes with strict streaming byte cap (required for Svix HMAC verification)
+  let rawBody: string;
+  try {
+    rawBody = await readBoundedText(request, API_BODY_LIMITS.webhookBytes);
+  } catch (error) {
+    return toApiErrorResponse(error, "Invalid webhook payload");
+  }
 
-  // Verify the webhook
+  if (!rawBody) {
+    return apiErrorResponse("bad_request", "Empty webhook payload");
+  }
+
+  // Verify the webhook against exact raw body
   const wh = new Webhook(WEBHOOK_SECRET);
   let evt: WebhookEvent;
 
   try {
-    evt = wh.verify(body, {
+    evt = wh.verify(rawBody, {
       "svix-id": svix_id,
       "svix-timestamp": svix_timestamp,
       "svix-signature": svix_signature,
     }) as WebhookEvent;
-  } catch (err) {
-    console.error("Webhook verification failed:", err);
-    return NextResponse.json(
-      { error: "Invalid signature" },
-      { status: 400 }
-    );
+  } catch {
+    return apiErrorResponse("bad_request", "Invalid signature");
   }
 
-  // Handle the webhook event
   const eventType = evt.type;
 
   try {
@@ -70,16 +73,13 @@ export async function POST(request: Request) {
         break;
 
       default:
-        console.log(`Unhandled webhook event: ${eventType}`);
+        break;
     }
 
     return NextResponse.json({ received: true });
   } catch (error) {
     console.error(`Error handling ${eventType}:`, error);
-    return NextResponse.json(
-      { error: "Webhook handler error" },
-      { status: 500 }
-    );
+    return apiErrorResponse("internal_error", "Webhook handler error");
   }
 }
 
@@ -94,7 +94,6 @@ interface ClerkUserData {
 async function handleUserCreated(data: ClerkUserData) {
   const { id: clerkUserId } = data;
 
-  // Create default user preferences
   const { error } = await supabase.from("user_preferences").insert({
     clerk_user_id: clerkUserId,
     default_model: null,
@@ -102,50 +101,58 @@ async function handleUserCreated(data: ClerkUserData) {
   });
 
   if (error && error.code !== "23505") {
-    // Ignore duplicate key errors
     throw error;
   }
-
-  console.log(`Created preferences for user: ${clerkUserId}`);
 }
 
 async function handleUserUpdated(data: ClerkUserData) {
   const { id: clerkUserId } = data;
 
-  // Ensure user preferences exist
-  const { data: existing } = await supabase
+  const { data: existing, error } = await supabase
     .from("user_preferences")
     .select("id")
     .eq("clerk_user_id", clerkUserId)
     .single();
 
+  if (error && error.code !== "PGRST116") {
+    throw error;
+  }
+
   if (!existing) {
     await handleUserCreated(data);
   }
-
-  console.log(`Updated user: ${clerkUserId}`);
 }
 
 async function handleUserDeleted(data: ClerkUserData) {
   const { id: clerkUserId } = data;
 
-  // Soft delete all user projects
-  await supabase
+  const projectRes = await supabase
     .from("projects")
     .update({ deleted_at: new Date().toISOString() })
     .eq("clerk_user_id", clerkUserId);
+  if (projectRes.error) throw projectRes.error;
 
-  // Delete user preferences
-  await supabase
+  const prefRes = await supabase
     .from("user_preferences")
     .delete()
     .eq("clerk_user_id", clerkUserId);
+  if (prefRes.error) throw prefRes.error;
 
-  // Delete API keys
-  await supabase
+  const keyRes = await supabase
     .from("api_keys")
     .delete()
     .eq("clerk_user_id", clerkUserId);
+  if (keyRes.error) throw keyRes.error;
 
-  console.log(`Deleted data for user: ${clerkUserId}`);
+  const tokenRes = await supabase
+    .from("api_tokens")
+    .delete()
+    .eq("clerk_user_id", clerkUserId);
+  if (tokenRes.error) throw tokenRes.error;
+
+  const captureRes = await supabase
+    .from("quick_captures")
+    .delete()
+    .eq("clerk_user_id", clerkUserId);
+  if (captureRes.error) throw captureRes.error;
 }

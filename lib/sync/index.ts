@@ -1,4 +1,11 @@
-export { queueChange, getQueuedChanges, removeFromQueue, clearQueue, getPendingCount } from "./queue";
+export {
+  queueChange,
+  getQueuedChanges,
+  removeFromQueue,
+  clearQueue,
+  getPendingCount,
+  recoverStuckSyncingItems,
+} from "./queue";
 export { pushChanges, canPush } from "./push";
 export { pullChanges, fullPull } from "./pull";
 export { detectConflict, createConflict, autoResolve, getDifferingFields } from "./conflict-resolver";

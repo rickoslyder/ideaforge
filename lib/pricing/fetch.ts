@@ -1,9 +1,8 @@
 import type { PricingData, ModelPricing } from "./types";
 import { getCachedPricing, setCachedPricing } from "./cache";
 
-// LiteLLM pricing data URL
-const LITELLM_PRICING_URL =
-  "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
+// Internal API route proxy (server fetches LiteLLM catalog via Layer-0 http-safe.ts)
+const INTERNAL_PRICING_API = "/api/llm/pricing";
 
 // Fallback pricing for common models (in case fetch fails)
 const FALLBACK_PRICING: Record<string, ModelPricing> = {
@@ -54,7 +53,6 @@ const FALLBACK_PRICING: Record<string, ModelPricing> = {
 export async function fetchPricingData(
   forceRefresh: boolean = false
 ): Promise<PricingData> {
-  // Check cache first
   if (!forceRefresh) {
     const cached = getCachedPricing();
     if (cached) {
@@ -63,7 +61,7 @@ export async function fetchPricingData(
   }
 
   try {
-    const response = await fetch(LITELLM_PRICING_URL, {
+    const response = await fetch(INTERNAL_PRICING_API, {
       signal: AbortSignal.timeout(10000),
     });
 
@@ -71,23 +69,29 @@ export async function fetchPricingData(
       throw new Error(`HTTP ${response.status}`);
     }
 
-    const rawData = await response.json();
-
-    // Transform LiteLLM format to our format
+    const rawData: unknown = await response.json();
     const models: Record<string, ModelPricing> = {};
 
-    for (const [modelName, info] of Object.entries(rawData)) {
-      const modelInfo = info as Record<string, unknown>;
-      if (
-        typeof modelInfo.input_cost_per_token === "number" &&
-        typeof modelInfo.output_cost_per_token === "number"
-      ) {
-        models[modelName] = {
-          model: modelName,
-          inputCostPer1kTokens: (modelInfo.input_cost_per_token as number) * 1000,
-          outputCostPer1kTokens: (modelInfo.output_cost_per_token as number) * 1000,
-          contextWindow: modelInfo.max_tokens as number | undefined,
-        };
+    if (rawData && typeof rawData === "object" && !Array.isArray(rawData)) {
+      for (const [modelName, info] of Object.entries(
+        rawData as Record<string, unknown>
+      )) {
+        if (!info || typeof info !== "object" || Array.isArray(info)) continue;
+        const modelInfo = info as Record<string, unknown>;
+        if (
+          typeof modelInfo.input_cost_per_token === "number" &&
+          typeof modelInfo.output_cost_per_token === "number"
+        ) {
+          models[modelName] = {
+            model: modelName,
+            inputCostPer1kTokens: modelInfo.input_cost_per_token * 1000,
+            outputCostPer1kTokens: modelInfo.output_cost_per_token * 1000,
+            contextWindow:
+              typeof modelInfo.max_tokens === "number"
+                ? modelInfo.max_tokens
+                : undefined,
+          };
+        }
       }
     }
 
@@ -99,10 +103,7 @@ export async function fetchPricingData(
 
     setCachedPricing(pricingData);
     return pricingData;
-  } catch (error) {
-    console.warn("Failed to fetch LiteLLM pricing, using fallback:", error);
-
-    // Return fallback data
+  } catch {
     return {
       models: FALLBACK_PRICING,
       lastFetched: new Date().toISOString(),
@@ -115,22 +116,24 @@ export function getPricingForModel(
   pricingData: PricingData,
   modelName: string
 ): ModelPricing | null {
-  // Direct match
-  if (pricingData.models[modelName]) {
+  if (!modelName) return null;
+
+  // Direct own-property lookup (immune to Object.prototype keys like "toString"/"constructor")
+  if (Object.hasOwn(pricingData.models, modelName)) {
     return pricingData.models[modelName];
   }
 
-  // Try to find partial match
   const normalizedName = modelName.toLowerCase();
   for (const [key, pricing] of Object.entries(pricingData.models)) {
-    if (key.toLowerCase().includes(normalizedName) ||
-        normalizedName.includes(key.toLowerCase())) {
+    if (
+      key.toLowerCase().includes(normalizedName) ||
+      normalizedName.includes(key.toLowerCase())
+    ) {
       return pricing;
     }
   }
 
-  // Check fallback
-  if (FALLBACK_PRICING[modelName]) {
+  if (Object.hasOwn(FALLBACK_PRICING, modelName)) {
     return FALLBACK_PRICING[modelName];
   }
 

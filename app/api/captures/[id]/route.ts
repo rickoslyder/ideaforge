@@ -1,19 +1,21 @@
 import { NextRequest, NextResponse } from "next/server";
 import { auth } from "@clerk/nextjs/server";
 import { deleteCapture, convertCaptureToProject } from "@/lib/db/queries/captures";
+import { API_BODY_LIMITS } from "@/lib/state/security-policy";
+import {
+  apiErrorResponse,
+  readBoundedJson,
+  toApiErrorResponse,
+} from "@/lib/primitives/api-boundary";
 
 interface RouteContext {
   params: Promise<{ id: string }>;
 }
 
-/**
- * DELETE /api/captures/[id]
- * Delete a capture
- */
-export async function DELETE(req: NextRequest, context: RouteContext) {
+export async function DELETE(_req: NextRequest, context: RouteContext) {
   const { userId } = await auth();
   if (!userId) {
-    return new Response("Unauthorized", { status: 401 });
+    return apiErrorResponse("unauthorized", "Unauthorized");
   }
 
   try {
@@ -21,25 +23,31 @@ export async function DELETE(req: NextRequest, context: RouteContext) {
     await deleteCapture(captureId, userId);
     return NextResponse.json({ success: true });
   } catch (error) {
-    console.error("Error deleting capture:", error);
-    return new Response("Failed to delete capture", { status: 500 });
+    return toApiErrorResponse(error, "Failed to delete capture");
   }
 }
 
-/**
- * POST /api/captures/[id]
- * Convert capture to project
- */
 export async function POST(req: NextRequest, context: RouteContext) {
   const { userId } = await auth();
   if (!userId) {
-    return new Response("Unauthorized", { status: 401 });
+    return apiErrorResponse("unauthorized", "Unauthorized");
   }
 
   try {
     const { id: captureId } = await context.params;
-    const body = await req.json().catch(() => ({}));
-    const { name } = body as { name?: string };
+    const body = await readBoundedJson<{ name?: unknown }>(
+      req,
+      API_BODY_LIMITS.defaultJsonBytes,
+      { allowEmpty: true }
+    );
+
+    let name: string | undefined;
+    if (body.name !== undefined) {
+      if (typeof body.name !== "string" || body.name.trim().length === 0 || body.name.length > 200) {
+        return apiErrorResponse("bad_request", "Invalid project name");
+      }
+      name = body.name.trim();
+    }
 
     const result = await convertCaptureToProject(captureId, userId, { name });
 
@@ -49,8 +57,14 @@ export async function POST(req: NextRequest, context: RouteContext) {
       localId: result.localId,
     });
   } catch (error) {
-    console.error("Error converting capture:", error);
-    const message = error instanceof Error ? error.message : "Failed to convert capture";
-    return NextResponse.json({ error: message }, { status: 500 });
+    if (error instanceof Error) {
+      if (error.message === "Capture not found") {
+        return apiErrorResponse("not_found", "Capture not found");
+      }
+      if (error.message === "Capture already converted to project") {
+        return apiErrorResponse("bad_request", "Capture already converted to project");
+      }
+    }
+    return toApiErrorResponse(error, "Failed to convert capture");
   }
 }

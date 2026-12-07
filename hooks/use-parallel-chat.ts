@@ -1,8 +1,7 @@
 "use client";
 
-import { useCallback, useRef } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import { useComparisonStore } from "@/stores/comparison-store";
-import type { SelectedModel } from "@/types/comparison";
 
 interface ParallelChatOptions {
   onError?: (modelId: string, error: string) => void;
@@ -10,29 +9,50 @@ interface ParallelChatOptions {
 }
 
 export function useParallelChat(options: ParallelChatOptions = {}) {
-  const { selectedModels, updateColumn, clearColumns } = useComparisonStore();
+  const {
+    selectedModels,
+    beginStreamGeneration,
+    invalidateGeneration,
+    beginColumnStream,
+    applyColumnChunk,
+    finishColumnStream,
+  } = useComparisonStore();
   const abortControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const generationRef = useRef<number>(0);
+
+  // Abort all active streams cleanly on unmount
+  useEffect(() => {
+    const controllers = abortControllersRef.current;
+    return () => {
+      generationRef.current += 1;
+      controllers.forEach((controller) => controller.abort());
+      controllers.clear();
+    };
+  }, []);
 
   const startParallelStreams = useCallback(
     async (
       prompt: string,
       systemPrompt?: string,
-      apiEndpoint: string = "/api/chat"
+      apiEndpoint: string = "/api/llm/chat"
     ) => {
-      // Clear previous content
-      clearColumns();
-
-      // Abort any existing streams
+      // Abort any existing streams before opening a fresh generation
       abortControllersRef.current.forEach((controller) => controller.abort());
       abortControllersRef.current.clear();
 
-      // Start streaming for each selected model
+      // Advance monotonic generation counter to fence stale chunks
+      const generation = beginStreamGeneration();
+      generationRef.current = generation;
+
       const streamPromises = selectedModels.map(async (model) => {
         const controller = new AbortController();
         abortControllersRef.current.set(model.id, controller);
 
-        // Mark as streaming
-        updateColumn(model.id, { isStreaming: true, error: undefined });
+        if (!beginColumnStream(model.id, generation)) {
+          return;
+        }
+
+        let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
 
         try {
           const response = await fetch(apiEndpoint, {
@@ -56,7 +76,7 @@ export function useParallelChat(options: ParallelChatOptions = {}) {
             throw new Error(`HTTP ${response.status}`);
           }
 
-          const reader = response.body?.getReader();
+          reader = response.body?.getReader();
           if (!reader) {
             throw new Error("No response body");
           }
@@ -66,6 +86,9 @@ export function useParallelChat(options: ParallelChatOptions = {}) {
           let fullContent = "";
 
           while (true) {
+            if (controller.signal.aborted || generationRef.current !== generation) {
+              break;
+            }
             const { done, value } = await reader.read();
             if (done) break;
 
@@ -74,61 +97,89 @@ export function useParallelChat(options: ParallelChatOptions = {}) {
             buffer = lines.pop() || "";
 
             for (const line of lines) {
-              if (line.startsWith("data: ")) {
-                const data = line.slice(6);
-                if (data === "[DONE]") continue;
+              if (!line.startsWith("data: ")) continue;
+              const data = line.slice(6).trim();
+              if (!data || data === "[DONE]") continue;
 
-                try {
-                  const parsed = JSON.parse(data);
-                  if (parsed.content) {
-                    fullContent += parsed.content;
-                    updateColumn(model.id, { content: fullContent });
-                  }
-                  if (parsed.error) {
-                    throw new Error(parsed.error);
-                  }
-                  if (parsed.inputTokens || parsed.outputTokens) {
-                    updateColumn(model.id, {
-                      inputTokens: parsed.inputTokens,
-                      outputTokens: parsed.outputTokens,
-                    });
-                  }
-                } catch (e) {
-                  // Skip invalid JSON
-                }
+              let parsed: {
+                content?: string;
+                error?: string;
+                inputTokens?: number;
+                outputTokens?: number;
+              };
+              try {
+                parsed = JSON.parse(data);
+              } catch {
+                // Skip malformed JSON frames only
+                continue;
+              }
+
+              if (parsed.error) {
+                throw new Error(parsed.error);
+              }
+
+              if (parsed.content) {
+                fullContent += parsed.content;
+                applyColumnChunk(model.id, generation, { content: fullContent });
+              }
+              if (parsed.inputTokens !== undefined || parsed.outputTokens !== undefined) {
+                applyColumnChunk(model.id, generation, {
+                  inputTokens: parsed.inputTokens,
+                  outputTokens: parsed.outputTokens,
+                });
               }
             }
           }
 
-          updateColumn(model.id, { isStreaming: false });
+          if (controller.signal.aborted || generationRef.current !== generation) {
+            finishColumnStream(model.id, generation, "aborted");
+            return;
+          }
+
+          finishColumnStream(model.id, generation, "completed");
           options.onComplete?.(model.id);
         } catch (error) {
-          if ((error as Error).name === "AbortError") {
-            updateColumn(model.id, { isStreaming: false });
+          if (
+            (error instanceof Error && error.name === "AbortError") ||
+            controller.signal.aborted ||
+            generationRef.current !== generation
+          ) {
+            finishColumnStream(model.id, generation, "aborted");
             return;
           }
 
           const errorMessage =
             error instanceof Error ? error.message : "Unknown error";
-          updateColumn(model.id, { isStreaming: false, error: errorMessage });
+          finishColumnStream(model.id, generation, "failed", errorMessage);
           options.onError?.(model.id, errorMessage);
         } finally {
-          abortControllersRef.current.delete(model.id);
+          if (reader) {
+            await reader.cancel().catch(() => undefined);
+            reader.releaseLock();
+          }
+          if (abortControllersRef.current.get(model.id) === controller) {
+            abortControllersRef.current.delete(model.id);
+          }
         }
       });
 
       await Promise.allSettled(streamPromises);
     },
-    [selectedModels, updateColumn, clearColumns, options]
+    [
+      selectedModels,
+      beginStreamGeneration,
+      beginColumnStream,
+      applyColumnChunk,
+      finishColumnStream,
+      options,
+    ]
   );
 
   const stopAllStreams = useCallback(() => {
     abortControllersRef.current.forEach((controller) => controller.abort());
     abortControllersRef.current.clear();
-    selectedModels.forEach((model) => {
-      updateColumn(model.id, { isStreaming: false });
-    });
-  }, [selectedModels, updateColumn]);
+    generationRef.current = invalidateGeneration();
+  }, [invalidateGeneration]);
 
   const stopStream = useCallback(
     (modelId: string) => {
@@ -136,10 +187,10 @@ export function useParallelChat(options: ParallelChatOptions = {}) {
       if (controller) {
         controller.abort();
         abortControllersRef.current.delete(modelId);
-        updateColumn(modelId, { isStreaming: false });
+        finishColumnStream(modelId, generationRef.current, "aborted");
       }
     },
-    [updateColumn]
+    [finishColumnStream]
   );
 
   return {

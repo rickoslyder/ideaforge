@@ -2,35 +2,32 @@ import { NextRequest, NextResponse } from "next/server";
 import { auth } from "@clerk/nextjs/server";
 import { getSnapshots, createSnapshotFromProject } from "@/lib/db/queries/snapshots";
 import { getProject, resolveProjectId } from "@/lib/db/queries/projects";
+import { API_BODY_LIMITS } from "@/lib/state/security-policy";
+import {
+  apiErrorResponse,
+  readBoundedJson,
+  toApiErrorResponse,
+} from "@/lib/primitives/api-boundary";
 
 export async function GET(
-  request: NextRequest,
+  _request: NextRequest,
   { params }: { params: { projectId: string } }
 ) {
   try {
     const { userId } = await auth();
     if (!userId) {
-      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+      return apiErrorResponse("unauthorized", "Unauthorized");
     }
 
-    // Resolve local ID to UUID if needed
     const resolvedId = await resolveProjectId(params.projectId, userId);
     if (!resolvedId) {
-      return NextResponse.json({ error: "Project not found" }, { status: 404 });
+      return apiErrorResponse("not_found", "Project not found");
     }
 
     const snapshots = await getSnapshots(resolvedId);
     return NextResponse.json({ snapshots });
   } catch (error) {
-    console.error("Error fetching snapshots:", {
-      message: error instanceof Error ? error.message : String(error),
-      stack: error instanceof Error ? error.stack : undefined,
-      error,
-    });
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : "Failed to fetch snapshots" },
-      { status: 500 }
-    );
+    return toApiErrorResponse(error, "Failed to fetch snapshots");
   }
 }
 
@@ -41,31 +38,33 @@ export async function POST(
   try {
     const { userId } = await auth();
     if (!userId) {
-      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+      return apiErrorResponse("unauthorized", "Unauthorized");
     }
 
-    const body = await request.json();
-    const trigger = body.trigger || "manual";
+    const body = await readBoundedJson<{ trigger?: unknown }>(
+      request,
+      API_BODY_LIMITS.defaultJsonBytes,
+      { allowEmpty: true }
+    );
+    const trigger =
+      body.trigger === undefined || body.trigger === "manual"
+        ? "manual"
+        : body.trigger === "auto"
+          ? "auto"
+          : null;
 
-    // Get current project state
+    if (!trigger) {
+      return apiErrorResponse("bad_request", "Invalid snapshot trigger");
+    }
+
     const project = await getProject(params.projectId, userId);
     if (!project) {
-      return NextResponse.json({ error: "Project not found" }, { status: 404 });
+      return apiErrorResponse("not_found", "Project not found");
     }
 
-    // Create snapshot from current state
     const snapshot = await createSnapshotFromProject(project, trigger);
-
     return NextResponse.json({ snapshot });
   } catch (error) {
-    console.error("Error creating snapshot:", {
-      message: error instanceof Error ? error.message : String(error),
-      stack: error instanceof Error ? error.stack : undefined,
-      error,
-    });
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : "Failed to create snapshot" },
-      { status: 500 }
-    );
+    return toApiErrorResponse(error, "Failed to create snapshot");
   }
 }
