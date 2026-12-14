@@ -125,16 +125,7 @@ export function getPricingForModel(
 
   const normalizedName = modelName.toLowerCase();
   for (const [key, pricing] of Object.entries(pricingData.models)) {
-    if (
-      key.toLowerCase().includes(normalizedName) ||
-      normalizedName.includes(key.toLowerCase())
-    ) {
-      return pricing;
-    }
-  }
-
-  if (Object.hasOwn(FALLBACK_PRICING, modelName)) {
-    return FALLBACK_PRICING[modelName];
+    if(key.toLowerCase()===normalizedName)return pricing;
   }
 
   return null;

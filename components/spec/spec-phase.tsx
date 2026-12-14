@@ -1,6 +1,9 @@
 "use client";
 
-import { useState } from "react";
+import { ComparisonContainer } from "@/components/comparison/comparison-container";
+import { useLocalProject, updateLocalProject } from "@/lib/local-db/hooks";
+import { archive, revision, type Source } from "@/lib/implementation";
+import { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { Settings, FileText, ArrowRight, Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -39,13 +42,50 @@ export function SpecPhase({
   const { config, getEnabledSections } = useSpecConfig(projectId);
   const { getModelForPhase } = useModelConfig();
   const [generatedSpec, setGeneratedSpec] = useState<string>(initialSpec || "");
-  const [activeTab, setActiveTab] = useState<"chat" | "preview">(
-    initialSpec ? "preview" : "chat"
+  const [activeTab, setActiveTab] = useState<"chat" | "preview" | "compare">(
+    initialSpec ? "preview" : "chat",
   );
   const [isSaving, setIsSaving] = useState(false);
 
+  const project = useLocalProject(projectId);
+  const [dirty, setDirty] = useState(false);
+  useEffect(() => {
+    if (!dirty) setGeneratedSpec(initialSpec || "");
+  }, [initialSpec, dirty]);
+  async function merge(content: string, sources: Source[]) {
+    if (
+      !project ||
+      (project.requestContent || project.initialIdea) !== projectRequest
+    )
+      throw Error("Request changed. Reopen comparison.");
+    const next = {
+      ...project,
+      specContent: content,
+      specConfig: {
+        sections: [],
+        ...project.specConfig,
+        handoff: { ...project.specConfig?.handoff, sources },
+      },
+    };
+    const handoff = archive(
+      next.specConfig.handoff,
+      revision(next, "Merged specification"),
+    );
+    await updateLocalProject(
+      projectId,
+      { specContent: content, specConfig: { ...next.specConfig, handoff } },
+      project,
+    );
+    setGeneratedSpec(content);
+    setDirty(false);
+    setActiveTab("preview");
+  }
   const systemPrompt = projectRequest
-    ? getFullSpecPrompt(projectRequest, getEnabledSections(), config.customInstructions)
+    ? getFullSpecPrompt(
+        projectRequest,
+        getEnabledSections(),
+        config.customInstructions,
+      )
     : undefined;
   const model = getModelForPhase("spec");
 
@@ -112,11 +152,22 @@ export function SpecPhase({
 
   return (
     <div className="h-full flex flex-col">
-      <div className="border-b px-4 py-3 flex items-center justify-between">
+      <div className="border-b px-4 py-3 flex flex-wrap gap-2 items-center justify-between">
         <div className="flex items-center gap-4">
-          <Tabs value={activeTab} onValueChange={(v) => setActiveTab(v as "chat" | "preview")}>
+          <Tabs
+            value={activeTab}
+            onValueChange={(v) =>
+              setActiveTab(v as "chat" | "preview" | "compare")
+            }
+          >
             <TabsList>
               <TabsTrigger value="chat">Chat</TabsTrigger>
+              <TabsTrigger
+                value="compare"
+                disabled={!projectRequest || dirty || isLoading}
+              >
+                Compare
+              </TabsTrigger>
               <TabsTrigger value="preview" disabled={!hasSpec}>
                 Preview
               </TabsTrigger>
@@ -133,6 +184,24 @@ export function SpecPhase({
             <Settings className="mr-2 h-4 w-4" />
             Configure
           </Button>
+          {dirty && (
+            <Button
+              size="sm"
+              onClick={async () => {
+                try {
+                  await savePhaseContent("spec", generatedSpec);
+                  setDirty(false);
+                } catch {
+                  toast({
+                    title: "Could not save your changes",
+                    variant: "destructive",
+                  });
+                }
+              }}
+            >
+              Save edits
+            </Button>
+          )}
           {hasSpec && (
             <Button size="sm" onClick={handleProceedToPlan} disabled={isSaving}>
               {isSaving ? (
@@ -152,7 +221,16 @@ export function SpecPhase({
       </div>
 
       <div className="flex-1 overflow-hidden">
-        {activeTab === "chat" ? (
+        {activeTab === "compare" ? (
+          <div className="h-full overflow-auto p-4">
+            <ComparisonContainer
+              key={JSON.stringify([projectId, systemPrompt, initialSpec])}
+              prompt="Generate the complete specification document."
+              systemPrompt={systemPrompt}
+              onMerge={merge}
+            />
+          </div>
+        ) : activeTab === "chat" ? (
           !projectRequest ? (
             <div className="h-full flex items-center justify-center">
               <Card className="max-w-md">
@@ -165,7 +243,9 @@ export function SpecPhase({
                 </CardHeader>
                 <CardContent>
                   <Button
-                    onClick={() => router.push(`/projects/${projectId}/request`)}
+                    onClick={() =>
+                      router.push(`/projects/${projectId}/request`)
+                    }
                     className="w-full"
                   >
                     Go to Request Phase
@@ -199,6 +279,7 @@ export function SpecPhase({
             </div>
           ) : (
             <ChatInterface
+              projectId={projectId}
               messages={messages}
               streamingMessage={streamingMessage}
               isLoading={isLoading}
@@ -215,7 +296,10 @@ export function SpecPhase({
             <MarkdownPreview
               content={generatedSpec}
               editable
-              onChange={setGeneratedSpec}
+              onChange={(v) => {
+                setGeneratedSpec(v);
+                setDirty(true);
+              }}
             />
           </div>
         )}

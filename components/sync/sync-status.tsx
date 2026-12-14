@@ -9,10 +9,33 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
+import { useAuth } from "@clerk/nextjs";
+import { getDb } from "@/lib/local-db/client";
+import { downloadFile } from "@/lib/export/clipboard";
 import { useSync } from "@/hooks/use-sync";
 import { formatDistanceToNow } from "date-fns";
 
 export function SyncStatus() {
+  const { userId } = useAuth();
+  async function exportRecovery() {
+    if (!userId) return;
+    const projects = await getDb()
+      .projects.where("clerkUserId")
+      .equals(userId)
+      .toArray();
+    const versions = projects.flatMap((p) =>
+      (p.recovery || []).map((r) => ({ name: p.name, ...r })),
+    );
+    if (!versions.length) {
+      alert("This browser has no resolved conflicts for your account.");
+      return;
+    }
+    downloadFile(
+      JSON.stringify(versions, null, 2),
+      "recovered-drafts.json",
+      "application/json",
+    );
+  }
   const {
     syncState,
     lastSyncedAt,
@@ -20,6 +43,10 @@ export function SyncStatus() {
     isOnline,
     isSyncing,
     triggerSync,
+    conflicts,
+    pulled,
+    error,
+    lastPushedAt,
   } = useSync();
 
   const getStatusIcon = () => {
@@ -38,6 +65,7 @@ export function SyncStatus() {
   const getStatusText = () => {
     if (!isOnline) return "Offline";
     if (isSyncing) return "Syncing...";
+    if (conflicts.length) return conflicts.length + " conflicts";
     if (syncState === "error") return "Sync error";
     if (pendingChanges > 0) return `${pendingChanges} pending`;
     return "Synced";
@@ -45,7 +73,7 @@ export function SyncStatus() {
 
   const getLastSyncText = () => {
     if (!lastSyncedAt) return "Never synced";
-    return `Last synced ${formatDistanceToNow(new Date(lastSyncedAt), { addSuffix: true })}`;
+    return `Latest server change ${formatDistanceToNow(new Date(lastSyncedAt), { addSuffix: true })}`;
   };
 
   return (
@@ -55,10 +83,7 @@ export function SyncStatus() {
           <Button
             variant="ghost"
             size="sm"
-            className={cn(
-              "gap-2 h-8",
-              !isOnline && "text-muted-foreground"
-            )}
+            className={cn("gap-2 h-8", !isOnline && "text-muted-foreground")}
             onClick={() => isOnline && triggerSync()}
             disabled={isSyncing || !isOnline}
           >
@@ -73,6 +98,11 @@ export function SyncStatus() {
         </TooltipTrigger>
         <TooltipContent>
           <p>{getLastSyncText()}</p>
+          <p>{pulled} changes pulled</p>
+          {lastPushedAt && (
+            <p>Last push {new Date(lastPushedAt).toLocaleString()}</p>
+          )}
+          {error && <p>{error}</p>}
           {pendingChanges > 0 && (
             <p className="text-xs text-muted-foreground">
               {pendingChanges} change{pendingChanges !== 1 ? "s" : ""} pending
@@ -80,6 +110,14 @@ export function SyncStatus() {
           )}
         </TooltipContent>
       </Tooltip>
+      <Button
+        variant="ghost"
+        size="sm"
+        title="Download both versions of resolved conflicts from this browser"
+        onClick={exportRecovery}
+      >
+        Recovery
+      </Button>
     </TooltipProvider>
   );
 }

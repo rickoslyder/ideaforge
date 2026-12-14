@@ -1,15 +1,23 @@
 "use client";
 
+import { useAuth } from "@clerk/nextjs";
 import { useState, useEffect, useRef } from "react";
-import { useLocalProject, updateLocalProject, updateProjectPhase } from "@/lib/local-db/hooks";
+import {
+  useLocalProject,
+  updateLocalProject,
+  updateProjectPhase,
+} from "@/lib/local-db/hooks";
 import { getDb } from "@/lib/local-db/client";
 import type { LocalProject } from "@/lib/local-db/schema";
 import type { Phase, SpecConfig } from "@/lib/db/types";
 import type { ProjectDetail, UpdateProjectInput } from "@/types/project";
 
 export function useProject(localId: string) {
+  const { userId } = useAuth();
   const localProject = useLocalProject(localId);
-  const [serverProject, setServerProject] = useState<ProjectDetail | null>(null);
+  const [serverProject, setServerProject] = useState<ProjectDetail | null>(
+    null,
+  );
   const [isLoadingFromServer, setIsLoadingFromServer] = useState(false);
   const [serverFetchDone, setServerFetchDone] = useState(false);
   const fetchAttempted = useRef(false);
@@ -25,7 +33,10 @@ export function useProject(localId: string) {
 
   useEffect(() => {
     // Skip if we found it locally
-    if (localProject) return;
+    if (localProject) {
+      setServerProject(null);
+      return;
+    }
 
     // Skip if we already attempted server fetch for this localId
     if (fetchAttempted.current) return;
@@ -33,7 +44,10 @@ export function useProject(localId: string) {
     // Give local DB a moment to respond, then try server
     const timer = setTimeout(async () => {
       // Double-check we haven't found it locally
-      if (localProject) return;
+      if (localProject) {
+        setServerProject(null);
+        return;
+      }
 
       fetchAttempted.current = true;
       setIsLoadingFromServer(true);
@@ -42,13 +56,18 @@ export function useProject(localId: string) {
         const response = await fetch(`/api/projects/${localId}`);
         if (response.ok) {
           const data = await response.json();
-          if (data.project) {
+          if (
+            data.project &&
+            data.project.clerk_user_id === userId &&
+            !data.project.deleted_at
+          ) {
             // Add to local DB for future access
             const db = getDb();
             const now = new Date();
             const localProjectData: LocalProject = {
-              localId: data.project.local_id,
+              localId: data.project.local_id || data.project.id,
               remoteId: data.project.id,
+              serverVersion: data.project.updated_at,
               clerkUserId: data.project.clerk_user_id,
               name: data.project.name,
               initialIdea: data.project.initial_idea,
@@ -64,7 +83,15 @@ export function useProject(localId: string) {
             };
 
             // Use put to insert or update
-            await db.projects.put(localProjectData);
+            await db.transaction("rw", db.projects, async () => {
+              const existing = await db.projects.get(localProjectData.localId);
+              if (
+                existing &&
+                (existing.clerkUserId !== userId || existing.deletedAt)
+              )
+                throw Error("Unavailable local project");
+              if (!existing) await db.projects.add(localProjectData);
+            });
 
             setServerProject({
               localId: localProjectData.localId,
@@ -90,7 +117,7 @@ export function useProject(localId: string) {
     }, 100); // Small delay to let local DB respond first
 
     return () => clearTimeout(timer);
-  }, [localId, localProject]);
+  }, [localId, localProject, userId]);
 
   const project: ProjectDetail | undefined = localProject
     ? {

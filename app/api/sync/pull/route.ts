@@ -1,3 +1,4 @@
+import {readPage} from "@/lib/sync/pages";
 import { NextResponse } from "next/server";
 import { auth } from "@clerk/nextjs/server";
 import { pullChanges, fullPull, type LocalData } from "@/lib/sync/pull";
@@ -17,11 +18,13 @@ export async function POST(request: Request) {
     }
 
     const body = await readBoundedJson<{
+      table?: unknown; cursor?: unknown;
       lastSyncedAt?: unknown;
       localData?: unknown;
       fullSync?: unknown;
     }>(request, API_BODY_LIMITS.syncJsonBytes);
 
+    if(body.table!==undefined)return readPage(userId,body.table,body.cursor);
     const { lastSyncedAt, localData, fullSync } = body;
 
     if (fullSync === true) {

@@ -1,90 +1,79 @@
 "use client";
-
-import { useEffect, useState, useCallback } from "react";
+import { Fragment, useEffect, useState } from "react";
 import { useAuth } from "@clerk/nextjs";
+import { liveQuery } from "dexie";
+import { getDb } from "@/lib/local-db/client";
 import { useSyncStore } from "@/stores/sync-store";
-import { getSyncEngine, destroySyncEngine } from "@/lib/sync/engine";
+import { useSync } from "@/hooks/use-sync";
+import { decide } from "@/lib/sync/reconcile";
 import { OfflineBanner } from "@/components/sync/offline-banner";
 import { ConflictDialog } from "@/components/sync/conflict-dialog";
 
-const SYNC_INTERVAL = 30000; // 30 seconds
-
-interface SyncProviderProps {
-  children: React.ReactNode;
-}
-
-export function SyncProvider({ children }: SyncProviderProps) {
-  const { isSignedIn } = useAuth();
-  const [conflictDialogOpen, setConflictDialogOpen] = useState(false);
-
-  const {
-    conflicts,
-    setSyncState,
-    setLastSyncedAt,
-    setPendingChanges,
-    setError,
-    removeConflict,
-  } = useSyncStore();
-
-  const currentConflict = conflicts[0] || null;
-
-  // Initialize sync engine
+export function SyncProvider({ children }: { children: React.ReactNode }) {
+  const { userId } = useAuth();
+  const { triggerSync, conflicts, removeConflict, setError } = useSync();
+  const [open, setOpen] = useState(false);
   useEffect(() => {
-    if (!isSignedIn) {
-      destroySyncEngine();
-      return;
-    }
-
-    const engine = getSyncEngine({
-      autoSyncInterval: SYNC_INTERVAL,
-      onSyncStateChange: setSyncState,
-      onPendingCountChange: setPendingChanges,
-      onError: setError,
-      onSyncComplete: setLastSyncedAt,
+    useSyncStore.setState({
+      lastSyncedAt: null,
+      lastPushedAt: null,
+      pulled: 0,
+      conflicts: [],
+      pendingChanges: 0,
+      error: null,
+      syncState: "idle",
     });
-
-    if (engine) {
-      engine.start();
-    }
-
-    return () => {
-      destroySyncEngine();
+    if (!userId) return;
+    const sub = liveQuery(async () => {
+      const projects = await getDb()
+        .projects.where("clerkUserId")
+        .equals(userId)
+        .toArray();
+      const owned = new Set(projects.map((p) => p.localId));
+      return (await getDb().syncQueue.toArray()).filter((i) =>
+        owned.has(
+          i.table === "projects" ? i.localId : String(i.data.projectLocalId),
+        ),
+      ).length;
+    }).subscribe((pendingChanges) => useSyncStore.setState({ pendingChanges }));
+    const refresh = () => {
+      useSyncStore.getState().setIsOnline(navigator.onLine);
+      if (navigator.onLine && !document.hidden) void triggerSync();
     };
-  }, [isSignedIn, setSyncState, setPendingChanges, setError, setLastSyncedAt]);
-
-  // Show conflict dialog when conflicts exist
-  useEffect(() => {
-    if (conflicts.length > 0 && !conflictDialogOpen) {
-      setConflictDialogOpen(true);
-    }
-  }, [conflicts.length, conflictDialogOpen]);
-
-  const handleResolveConflict = useCallback(
-    async (conflictId: string, resolution: "local" | "remote") => {
-      const conflict = conflicts.find((c) => c.id === conflictId);
-      if (!conflict) return;
-
-      // Apply resolution (in real app, would push the resolved version)
-      // For now, just remove the conflict
-      removeConflict(conflictId);
-
-      if (conflicts.length <= 1) {
-        setConflictDialogOpen(false);
-        setSyncState("idle");
-      }
-    },
-    [conflicts, removeConflict, setSyncState]
-  );
-
+    refresh();
+    const timer = setInterval(refresh, 60000);
+    window.addEventListener("online", refresh);
+    window.addEventListener("offline", refresh);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      sub.unsubscribe();
+      clearInterval(timer);
+      window.removeEventListener("online", refresh);
+      window.removeEventListener("offline", refresh);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, [userId, triggerSync]);
+  const current = conflicts[0];
+  useEffect(() => setOpen(!!current), [current]);
   return (
     <>
       <OfflineBanner />
-      {children}
+      <Fragment key={userId}>{children}</Fragment>
       <ConflictDialog
-        conflict={currentConflict}
-        open={conflictDialogOpen}
-        onOpenChange={setConflictDialogOpen}
-        onResolve={handleResolveConflict}
+        key={current?.id}
+        conflict={current ?? null}
+        open={open}
+        onOpenChange={setOpen}
+        onResolve={async (id, side) => {
+          if (!userId || !current || id !== current.id) return;
+          try {
+            await decide(userId, current, side);
+            removeConflict(id);
+            await triggerSync();
+          } catch (e) {
+            setError(e instanceof Error ? e.message : "Resolution failed");
+          }
+        }}
       />
     </>
   );

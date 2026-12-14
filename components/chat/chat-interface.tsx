@@ -13,7 +13,8 @@ interface ChatInterfaceProps {
   error: string | null;
   phase: "request" | "spec" | "plan";
   projectName?: string;
-  onSend: (message: string) => void;
+  projectId: string;
+  onSend: (message: string, context?:string) => void;
   onStop?: () => void;
   placeholder?: string;
   disabled?: boolean;
@@ -27,6 +28,7 @@ export function ChatInterface({
   error,
   phase,
   projectName,
+  projectId,
   onSend,
   onStop,
   placeholder,
@@ -55,7 +57,7 @@ export function ChatInterface({
             <ModelSelector phase={phase} disabled={isLoading} />
           </div>
         )}
-        <ChatInput
+        <ChatInput key={projectId+phase} projectId={projectId}
           onSend={onSend}
           onStop={onStop}
           isLoading={isLoading}

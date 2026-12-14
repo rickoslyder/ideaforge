@@ -1,6 +1,7 @@
 "use client";
 
-import { useState } from "react";
+import { opportunities } from "@/lib/opportunities";
+import { useState, useMemo } from "react";
 import Link from "next/link";
 import {
   Inbox,
@@ -158,7 +159,8 @@ function ConvertedCaptureCard({ capture }: { capture: ConvertedCapture }) {
             <CardTitle className="text-lg truncate">{capture.title}</CardTitle>
             <CardDescription className="flex items-center gap-2 mt-1">
               <CheckCircle2 className="h-3 w-3 text-green-500" />
-              Converted {capture.converted_at && formatDate(capture.converted_at)}
+              Converted{" "}
+              {capture.converted_at && formatDate(capture.converted_at)}
               <Badge variant="secondary" className="text-xs">
                 {getSourceIcon(capture.source_type)}
                 <span className="ml-1">{capture.source_type}</span>
@@ -217,6 +219,7 @@ export default function CapturesPage() {
     deleteCapture,
     convertToProject,
   } = useCaptures();
+  const ranked = useMemo(() => opportunities(captures), [captures]);
   const [converting, setConverting] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
@@ -257,7 +260,8 @@ export default function CapturesPage() {
       </div>
 
       <Tabs defaultValue="inbox" className="w-full">
-        <TabsList>
+        <TabsList className="flex flex-wrap h-auto w-fit">
+          <TabsTrigger value="opportunities">Opportunities</TabsTrigger>
           <TabsTrigger value="inbox" className="gap-2">
             <Inbox className="h-4 w-4" />
             Inbox
@@ -278,6 +282,43 @@ export default function CapturesPage() {
           </TabsTrigger>
         </TabsList>
 
+        <TabsContent value="opportunities" className="mt-6 grid gap-5">
+          <p className="text-sm text-muted-foreground">
+            Repeated topics in your inbox, ranked by related captures and
+            distinct source URLs. A shared tag or two shared terms count as a
+            match.
+          </p>
+          {!ranked.some((r) => r.related.length > 0) && (
+            <p>
+              No repeated topics yet. Add tags when capturing related ideas.
+            </p>
+          )}
+          {ranked
+            .filter((r) => r.related.length)
+            .map(({ capture, related, sources, topics }) => (
+              <section key={capture.id} className="space-y-2">
+                <h3 className="font-medium">{topics.join(" · ")}</h3>
+                <details>
+                  <summary className="cursor-pointer text-sm">
+                    {related.length} related captures · {sources} distinct
+                    source URLs
+                  </summary>
+                  <ul className="list-disc ml-5 text-sm">
+                    {related.map((item) => (
+                      <li key={item.id}>{item.title}</li>
+                    ))}
+                  </ul>
+                </details>
+                <InboxCaptureCard
+                  capture={capture}
+                  onConvert={() => handleConvert(capture.id)}
+                  onDelete={() => setConfirmDelete(capture.id)}
+                  isConverting={converting === capture.id}
+                  isDeleting={deleting === capture.id}
+                />
+              </section>
+            ))}
+        </TabsContent>
         <TabsContent value="inbox" className="mt-6">
           {isLoading ? (
             <div className="flex items-center justify-center py-12">

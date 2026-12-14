@@ -53,6 +53,9 @@ export function PlanPhase({
   const [isSaving, setIsSaving] = useState(false);
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
 
+  useEffect(()=>{
+    if(!hasUnsavedChanges)setSteps(initialPlanContent?parsePlan(initialPlanContent):[])
+  },[initialPlanContent,hasUnsavedChanges])
   const systemPrompt =
     projectRequest && projectSpec
       ? getPlanPhaseSystemPrompt(projectRequest, projectSpec)
@@ -352,7 +355,7 @@ export function PlanPhase({
               </Card>
             </div>
           ) : (
-            <ChatInterface
+            <ChatInterface projectId={projectId}
               messages={messages}
               streamingMessage={streamingMessage}
               isLoading={isLoading}

@@ -130,6 +130,7 @@ export interface QuickCapture {
 }
 
 export interface SpecConfig {
+  handoff?: import('../implementation').Handoff;
   sections: SpecSection[];
 }
 

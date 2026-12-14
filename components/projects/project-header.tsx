@@ -46,6 +46,7 @@ export function ProjectHeader({ name, projectId, project }: ProjectHeaderProps) 
         <h1 className="text-lg font-semibold">{name}</h1>
       </div>
 
+      <Link className="ml-auto mr-2 text-sm font-medium underline-offset-4 hover:underline" href={`/projects/${projectId}/handoff`}>Handoff</Link>
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
           <Button variant="ghost" size="icon" className="h-8 w-8">

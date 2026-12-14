@@ -10,9 +10,9 @@ export interface CostEstimate {
   model: string;
   inputTokens: number;
   outputTokens: number;
-  inputCost: number;
-  outputCost: number;
-  totalCost: number;
+  inputCost: number|null;
+  outputCost: number|null;
+  totalCost: number|null;
 }
 
 export interface PricingData {

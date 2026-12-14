@@ -22,10 +22,11 @@ export async function POST(request: Request) {
       return apiErrorResponse("unauthorized", "Unauthorized");
     }
 
-    const body = await readBoundedJson<{ changes?: unknown }>(
+    const body = await readBoundedJson<{ changes?: unknown; owner?: unknown }>(
       request,
       API_BODY_LIMITS.syncJsonBytes
     );
+    if (body.owner !== undefined && body.owner !== userId) return apiErrorResponse("unauthorized","Account changed");
     const changes = body.changes;
 
     if (!Array.isArray(changes)) {

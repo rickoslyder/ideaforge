@@ -21,9 +21,9 @@ export function calculateCost(
       model,
       inputTokens,
       outputTokens,
-      inputCost: 0,
-      outputCost: 0,
-      totalCost: 0,
+      inputCost: null,
+      outputCost: null,
+      totalCost: null,
     };
   }
 
@@ -50,9 +50,10 @@ export function estimateCostBeforeGeneration(
   return calculateCost(model, inputTokens, estimatedOutputTokens, pricingData);
 }
 
-export function formatCost(cost: number): string {
+export function formatCost(cost: number|null): string {
+  if(cost===null||!Number.isFinite(cost))return "Unknown";
   if (cost < 0.01) {
-    return `$${(cost * 100).toFixed(4)}¢`;
+    return `${(cost * 100).toFixed(4)}¢`;
   }
   return `$${cost.toFixed(4)}`;
 }
@@ -94,7 +95,7 @@ export function calculateComparisonCost(
   pricingData: PricingData
 ): {
   estimates: CostEstimate[];
-  totalCost: number;
+  totalCost: number|null;
   cheapest: string;
   mostExpensive: string;
 } {
@@ -102,11 +103,11 @@ export function calculateComparisonCost(
     estimateCostBeforeGeneration(model, prompt, estimatedOutputTokens, pricingData)
   );
 
-  const totalCost = estimates.reduce((sum, e) => sum + e.totalCost, 0);
-
-  const sorted = [...estimates].sort((a, b) => a.totalCost - b.totalCost);
-  const cheapest = sorted[0]?.model || models[0];
-  const mostExpensive = sorted[sorted.length - 1]?.model || models[0];
+  const priced=estimates.filter(e=>e.totalCost!==null);
+  const totalCost=priced.length===estimates.length?priced.reduce((sum,e)=>sum+e.totalCost!,0):null
+  const sorted=priced.sort((a,b)=>a.totalCost!-b.totalCost!)
+  const cheapest = sorted[0]?.model||""
+  const mostExpensive=sorted.at(-1)?.model||""
 
   return {
     estimates,

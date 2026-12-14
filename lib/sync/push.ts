@@ -7,6 +7,7 @@ export interface PushResult {
   success: boolean;
   changeId: string;
   entityId?: string;
+  version?: string;
   error?: string;
   retryable?: boolean;
 }
@@ -57,7 +58,7 @@ const ALLOWED_ATTACHMENT_FIELDS = new Set([
 
 function pickAllowedFields(
   raw: unknown,
-  allowlist: ReadonlySet<string>
+  allowlist: ReadonlySet<string>,
 ): Record<string, unknown> {
   const clean: Record<string, unknown> = {};
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
@@ -84,7 +85,7 @@ async function getOwnedProjectIds(userId: string): Promise<string[]> {
 // Process a single queued change with strict tenant ownership enforcement
 async function processChange(
   change: QueuedChange,
-  userId: string
+  userId: string,
 ): Promise<PushResult> {
   try {
     switch (change.entityType) {
@@ -119,9 +120,56 @@ async function processChange(
 // Push project changes (strictly scoped to clerk_user_id + field allowlist)
 async function pushProject(
   change: QueuedChange,
-  userId: string
+  userId: string,
 ): Promise<PushResult> {
   const safeFields = pickAllowedFields(change.data, ALLOWED_PROJECT_FIELDS);
+
+  // Current clients provide the exact server version they edited. A stale
+  // revision must be pulled and reviewed, never overwritten by a retry.
+  const input = change.data as {
+    baseVersion?: string | null;
+    remoteId?: string;
+    deleted_at?: string | null;
+  };
+  if (input && Object.hasOwn(input, "baseVersion")) {
+    const existing =
+      input.remoteId || (await resolveProjectId(change.localId, userId));
+    if (existing && !input.baseVersion)
+      throw new Error("Project exists. Pull before saving.");
+    if (!existing && input.baseVersion)
+      throw new Error("Project missing. Pull before saving.");
+    const fields = {
+      ...safeFields,
+      sync_status: "synced",
+      deleted_at:
+        change.operation === "delete" ? new Date().toISOString() : null,
+    };
+    const query = existing
+      ? supabase
+          .from("projects")
+          .update(fields)
+          .eq("id", existing)
+          .eq("clerk_user_id", userId)
+          .eq("updated_at", input.baseVersion!)
+      : supabase
+          .from("projects")
+          .insert({
+            ...fields,
+            local_id: change.localId,
+            clerk_user_id: userId,
+          });
+    const { data, error } = await query.select("id,updated_at").single();
+    if (error || !data)
+      throw new Error(
+        "Server changed. Sync again to review the latest version.",
+      );
+    return {
+      success: true,
+      changeId: change.id,
+      entityId: data.id,
+      version: data.updated_at,
+    };
+  }
 
   switch (change.operation) {
     case "create": {
@@ -206,7 +254,7 @@ async function pushProject(
 // Push message changes with strict parent-project tenant ownership enforcement
 async function pushMessage(
   change: QueuedChange,
-  userId: string
+  userId: string,
 ): Promise<PushResult> {
   const raw =
     change.data && typeof change.data === "object"
@@ -232,7 +280,10 @@ async function pushMessage(
         };
       }
 
-      const ownedProjectId = await resolveProjectId(requestedProjectRef, userId);
+      const ownedProjectId = await resolveProjectId(
+        requestedProjectRef,
+        userId,
+      );
       if (!ownedProjectId) {
         return {
           success: false,
@@ -339,7 +390,7 @@ async function pushMessage(
 // Push attachment changes with strict parent-project tenant ownership enforcement
 async function pushAttachment(
   change: QueuedChange,
-  userId: string
+  userId: string,
 ): Promise<PushResult> {
   const raw =
     change.data && typeof change.data === "object"
@@ -365,7 +416,10 @@ async function pushAttachment(
         };
       }
 
-      const ownedProjectId = await resolveProjectId(requestedProjectRef, userId);
+      const ownedProjectId = await resolveProjectId(
+        requestedProjectRef,
+        userId,
+      );
       if (!ownedProjectId) {
         return {
           success: false,
@@ -471,15 +525,14 @@ async function pushAttachment(
 // Push all queued changes in order
 export async function pushChanges(
   changes: QueuedChange[],
-  userId: string
+  userId: string,
 ): Promise<PushSummary> {
   const results: PushResult[] = [];
 
   for (const change of changes) {
-    const result = await withRetry(
-      () => processChange(change, userId),
-      { maxRetries: 1 }
-    ).catch((error) => ({
+    const result = await withRetry(() => processChange(change, userId), {
+      maxRetries: 1,
+    }).catch((error) => ({
       success: false,
       changeId: change.id,
       error: error instanceof Error ? error.message : "Failed to push change",
@@ -489,7 +542,10 @@ export async function pushChanges(
     results.push(result);
 
     // Stop batch on authorization errors
-    if (!result.success && result.error?.toLowerCase().includes("unauthorized")) {
+    if (
+      !result.success &&
+      result.error?.toLowerCase().includes("unauthorized")
+    ) {
       break;
     }
   }

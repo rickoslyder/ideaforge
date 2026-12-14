@@ -103,7 +103,7 @@ export function RequestPhase({
   }
 
   return (
-    <ChatInterface
+    <ChatInterface projectId={projectId}
       messages={messages}
       streamingMessage={streamingMessage}
       isLoading={isLoading}

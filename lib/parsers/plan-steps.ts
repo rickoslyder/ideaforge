@@ -68,6 +68,7 @@ export function parsePlanFromMarkdown(text: string): PlanStep[] {
           title: currentStep.title,
           description: currentStep.description || "",
           tasks: currentTasks,
+          dependencies: currentStep.dependencies,
           category: currentStep.category || "other",
         } as PlanStep);
       }
@@ -82,6 +83,12 @@ export function parsePlanFromMarkdown(text: string): PlanStep[] {
       continue;
     }
 
+    if (/^---\s*$/.test(line)) continue;
+    const dependencies = line.match(/^Depends on:\s*(.+)$/i)
+    if (currentStep && dependencies) {
+      currentStep.dependencies=dependencies[1].split(",").map(d=>d.trim()).filter(Boolean)
+      continue;
+    }
     // Match tasks (- [ ] Task or - Task or * Task)
     const taskMatch = line.match(/^[-*]\s*(?:\[[ x]?\])?\s*(.+)/);
     if (taskMatch && currentStep) {
@@ -108,6 +115,7 @@ export function parsePlanFromMarkdown(text: string): PlanStep[] {
       title: currentStep.title,
       description: currentStep.description?.trim() || "",
       tasks: currentTasks,
+          dependencies: currentStep.dependencies,
       category: currentStep.category || "other",
     } as PlanStep);
   }
@@ -210,7 +218,7 @@ export function serializePlan(steps: PlanStep[]): string {
   return steps
     .map(
       (step, index) =>
-        `## Step ${index + 1}: ${step.title}\n\n${step.description}\n\n### Tasks\n${step.tasks
+        `## Step ${index + 1}: ${step.title}\n\n${step.description}${step.dependencies?.length?"\n\nDepends on: "+step.dependencies.join(", "):""}\n\n### Tasks\n${step.tasks
           .map((t) => `- [${t.completed ? "x" : " "}] ${t.title}`)
           .join("\n")}`
     )

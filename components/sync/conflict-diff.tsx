@@ -21,13 +21,13 @@ export function ConflictDiff({
   const formatValue = (value: unknown): string => {
     if (value === null || value === undefined) return "(empty)";
     if (typeof value === "string") {
-      return value.length > 100 ? `${value.slice(0, 100)}...` : value;
+      return value;
     }
     return JSON.stringify(value, null, 2);
   };
 
   return (
-    <div className="grid grid-cols-2 gap-4">
+    <div className="grid grid-cols-2 gap-4 max-h-[50vh] overflow-auto break-words whitespace-pre-wrap">
       {/* Local Version */}
       <button
         onClick={() => onSelect("local")}

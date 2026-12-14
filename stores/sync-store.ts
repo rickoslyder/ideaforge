@@ -16,6 +16,8 @@ export interface SyncConflict {
 }
 
 interface SyncStore {
+  lastPushedAt: string | null;
+  pulled: number;
   // State
   syncState: SyncState;
   lastSyncedAt: string | null;
@@ -41,6 +43,7 @@ interface SyncStore {
 export const useSyncStore = create<SyncStore>()(
   persist(
     (set) => ({
+      lastPushedAt:null, pulled:0,
       syncState: "idle",
       lastSyncedAt: null,
       pendingChanges: 0,

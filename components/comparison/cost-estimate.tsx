@@ -1,7 +1,13 @@
 "use client";
 
 import { useMemo, useEffect, useState } from "react";
-import { DollarSign, TrendingDown, TrendingUp, RefreshCw, Loader2 } from "lucide-react";
+import {
+  DollarSign,
+  TrendingDown,
+  TrendingUp,
+  RefreshCw,
+  Loader2,
+} from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -27,10 +33,7 @@ interface CostEstimateProps {
   prompt: string;
   taskType?: "chat" | "spec" | "plan";
   sectionCount?: number;
-  actualUsage?: Record<
-    string,
-    { inputTokens: number; outputTokens: number }
-  >;
+  actualUsage?: Record<string, { inputTokens: number; outputTokens: number }>;
   className?: string;
 }
 
@@ -74,24 +77,19 @@ export function CostEstimate({
       models,
       prompt,
       estimatedOutput,
-      pricingData
+      pricingData,
     );
   }, [pricingData, models, prompt, taskType, sectionCount]);
 
   // Calculate actual costs if usage data is provided
   const actualCosts = useMemo(() => {
-    if (!pricingData || !actualUsage) return null;
+    if (!pricingData || !actualUsage || !Object.keys(actualUsage).length)
+      return null;
 
     let totalActual = 0;
     const byModel: Record<string, number> = {};
 
     for (const [model, usage] of Object.entries(actualUsage)) {
-      const estimate = calculateComparisonCost(
-        [model],
-        "",
-        0,
-        pricingData
-      );
       // Re-calculate with actual tokens
       const pricing = pricingData.models[model];
       if (pricing) {
@@ -103,15 +101,20 @@ export function CostEstimate({
       }
     }
 
-    return { total: totalActual, byModel };
-  }, [pricingData, actualUsage]);
+    return {
+      total: Object.keys(byModel).length === models.length ? totalActual : null,
+      byModel,
+    };
+  }, [pricingData, actualUsage, models]);
 
   if (isLoading) {
     return (
       <Card className={className}>
         <CardContent className="py-6 text-center">
           <Loader2 className="h-6 w-6 animate-spin mx-auto text-muted-foreground" />
-          <p className="text-sm text-muted-foreground mt-2">Loading pricing...</p>
+          <p className="text-sm text-muted-foreground mt-2">
+            Loading pricing...
+          </p>
         </CardContent>
       </Card>
     );
@@ -124,7 +127,12 @@ export function CostEstimate({
           <p className="text-sm text-muted-foreground">
             {error || "No models selected"}
           </p>
-          <Button variant="outline" size="sm" onClick={refreshPricing} className="mt-2">
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={refreshPricing}
+            className="mt-2"
+          >
             <RefreshCw className="h-4 w-4 mr-1" />
             Retry
           </Button>
@@ -162,6 +170,12 @@ export function CostEstimate({
       </CardHeader>
 
       <CardContent className="space-y-4">
+        <p className="text-xs">
+          {pricingData?.source === "fallback" ||
+          Date.now() - Date.parse(pricingData?.lastFetched || "") > 86400000
+            ? "Fallback or stale rates · verify before relying on estimates"
+            : "Estimates based on cached provider rates"}
+        </p>
         {/* Total estimated cost */}
         <div className="flex items-center justify-between p-3 rounded-lg bg-muted">
           <span className="text-sm font-medium">Estimated Total</span>
@@ -197,7 +211,9 @@ export function CostEstimate({
                 <span className="text-muted-foreground text-xs">
                   ~{formatTokens(estimate.inputTokens)} in
                 </span>
-                <span className="font-medium">{formatCost(estimate.totalCost)}</span>
+                <span className="font-medium">
+                  {formatCost(estimate.totalCost)}
+                </span>
               </div>
             </div>
           ))}
@@ -213,6 +229,12 @@ export function CostEstimate({
               </span>
             </div>
             <div className="space-y-1">
+              {Object.entries(actualUsage || {}).map(([model, usage]) => (
+                <p key={model} className="text-xs">
+                  {model} · {usage.inputTokens} input · {usage.outputTokens}{" "}
+                  output tokens
+                </p>
+              ))}
               {Object.entries(actualCosts.byModel).map(([model, cost]) => (
                 <div
                   key={model}

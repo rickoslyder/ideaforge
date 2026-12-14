@@ -3,6 +3,9 @@ import type { Phase, SyncStatus, MessageRole, AttachmentType, ExtractionStatus, 
 // Local database schema types (mirror Supabase but optimized for IndexedDB)
 
 export interface LocalProject {
+  serverVersion?: string;
+  remoteConflict?: import("@/lib/db/types").Project;
+  recovery?: Array<{savedAt:string,local:import("@/lib/db/types").Project,remote:import("@/lib/db/types").Project}>;
   localId: string;
   remoteId?: string;
   clerkUserId: string;
