@@ -1,4 +1,5 @@
 import { test, expect } from "@playwright/test";
+import { createHash } from "node:crypto";
 import { build } from "esbuild";
 
 test("pair, match a constraint, save an experiment and review history", async ({
@@ -93,6 +94,51 @@ test("pair, match a constraint, save an experiment and review history", async ({
     }),
   );
   await page.goto("https://fixture.test/frontier#frontier=a.b.ts.net:15443");
+  let online = false;
+  let actor = "reader";
+  const server = { watches: [], decisions: [] };
+  const calls = [];
+  await page.route("https://fixture.test/api/frontier/ticket", (r) =>
+    r.fulfill({
+      json: {
+        ticket: "temporary",
+        owner: actor,
+        collector: createHash("sha256")
+          .update("a.b.ts.net:15443")
+          .digest("hex"),
+      },
+    }),
+  );
+  await page.route("https://a.b.ts.net:15443/journal", async (r) => {
+    const { ticket, ops } = r.request().postDataJSON();
+    calls.push(ticket);
+    if (!online) return r.abort();
+    for (const { kind, value } of ops) {
+      if (kind === "decision") server.decisions.unshift(value);
+      else server.watches.unshift(value);
+    }
+    await r.fulfill({
+      headers: { "access-control-allow-origin": "https://fixture.test" },
+      json: server,
+    });
+  });
+  await page.evaluate(() =>
+    localStorage.setItem(
+      "frontier-v1:reader",
+      JSON.stringify({
+        watches: [],
+        decisions: [
+          {
+            at: new Date().toISOString(),
+            key: "old",
+            summary: "Existing",
+            note: "",
+            action: "Deferred",
+          },
+        ],
+      }),
+    ),
+  );
   await page.addScriptTag({ content: result.outputFiles[0].text });
   const click = (name) =>
     page.getByRole("button", { name, exact: true }).click();
@@ -117,11 +163,31 @@ test("pair, match a constraint, save an experiment and review history", async ({
   await click("Decisions");
   await page.getByText(/Started · Tutor/).click();
   await page
+    .locator("details[open]")
     .getByPlaceholder("Observed result, cost and evidence")
     .fill("Saved 3 hours");
   await click("Record outcome");
   await expect(page.getByText(/Validated · Tutor/)).toBeVisible();
   await click("History");
   await expect(page.getByText("Historical", { exact: true })).toBeVisible();
+  await expect(page.getByText(/Journal offline/)).toBeVisible();
+  online = true;
+  await click("Sync now");
+  await expect(page.getByText("Journal synced")).toBeVisible();
+  expect(server.decisions).toHaveLength(3);
+  expect(server.watches).toHaveLength(1);
+  expect(server.decisions[0].note).toBe("Saved 3 hours");
+  await page.evaluate(() => localStorage.removeItem("frontier-v1:reader"));
+  await page.reload();
+  await page.addScriptTag({ content: result.outputFiles[0].text });
+  await expect(page.getByText("Journal synced")).toBeVisible();
+  await click("Decisions");
+  await expect(page.getByText(/Validated · Tutor/)).toBeVisible();
+  await expect(page.getByText(/Deferred · Existing/)).toBeVisible();
+  const count = calls.length;
+  actor = "another";
+  await click("Sync now");
+  await expect(page.getByText(/Journal offline/)).toBeVisible();
+  expect(calls).toHaveLength(count);
   expect(errors).toEqual([]);
 });

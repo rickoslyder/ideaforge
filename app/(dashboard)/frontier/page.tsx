@@ -13,11 +13,11 @@ import {
   experiment,
   feedRoot,
   match,
-  type Journal,
   type Archive,
   type Signal,
   type Watch,
 } from "@/lib/frontier";
+import { useJournal } from "./use-journal";
 import { History } from "./history";
 
 const empty = {
@@ -58,12 +58,9 @@ export default function Page() {
 }
 function Workspace({ owner }: { owner: string }) {
   const storage = "frontier-v1:" + owner;
-  const [journal, setJournal] = useState<Journal>({
-    watches: [],
-    decisions: [],
-  });
   const [host, setHost] = useState("");
   const [root, setRoot] = useState("");
+  const { journal, save, status, retry } = useJournal(owner, root);
   const [signal, setSignal] = useState<Signal>();
   const [rows, setRows] = useState<Archive>();
   const [error, setError] = useState("");
@@ -78,8 +75,6 @@ function Workspace({ owner }: { owner: string }) {
   const { createProject } = useProjects();
   useEffect(() => {
     try {
-      const saved = localStorage.getItem(storage);
-      if (saved) setJournal(JSON.parse(saved));
       const paired = localStorage.getItem(storage + ":host") || "";
       const incoming = new URLSearchParams(location.hash.slice(1)).get(
         "frontier",
@@ -138,23 +133,10 @@ function Workspace({ owner }: { owner: string }) {
       });
     return () => c.abort();
   }, [tab, root, rows]);
-  function save(next: Journal) {
-    try {
-      localStorage.setItem(storage, JSON.stringify(next));
-      setJournal(next);
-      return true;
-    } catch {
-      setError("Storage is full. Export the journal before removing data.");
-      return false;
-    }
-  }
   function record(key: string, action: string, summary: string, note = "") {
     return save({
-      ...journal,
-      decisions: [
-        { key, action, summary, note, at: new Date().toISOString() },
-        ...journal.decisions,
-      ],
+      kind: "decision",
+      value: { key, action, summary, note, at: new Date().toISOString() },
     });
   }
   const fresh =
@@ -231,8 +213,9 @@ function Workspace({ owner }: { owner: string }) {
         >
           <h2 className="font-semibold">Connect your private collector</h2>
           <p className="text-sm">
-            The browser reads your tailnet feed directly. Project text stays in
-            IdeaForge. Use a host you control.
+            Connecting syncs saved watches, decisions and outcomes with your
+            private journal server. Unwatched projects and captures are matched
+            in this browser.
           </p>
           <Input
             aria-label="Private collector"
@@ -266,6 +249,14 @@ function Workspace({ owner }: { owner: string }) {
         </div>
       )}
       {error && <p role="alert">{error}</p>}
+      <div className="text-sm text-muted-foreground flex items-center gap-2">
+        <span role="status">{status}</span>
+        {root && (
+          <Button variant="ghost" size="sm" onClick={retry}>
+            Sync now
+          </Button>
+        )}
+      </div>
       <nav className="flex flex-wrap gap-1">
         {tabs.map((t) => (
           <Button
@@ -284,7 +275,7 @@ function Workspace({ owner }: { owner: string }) {
           <p className="text-sm text-muted-foreground">
             Active projects and inbox captures are matched automatically. Add a
             dormant repository, rejected idea or specific blocker below. Your
-            watch list and decisions stay in this browser.
+            watch list and decisions sync when connected.
           </p>
           <form
             className="grid gap-3 rounded-lg border p-4"
@@ -293,11 +284,8 @@ function Workspace({ owner }: { owner: string }) {
               if (!w.reason.trim() || !w.name.trim()) return;
               if (
                 save({
-                  ...journal,
-                  watches: [
-                    { ...w, id: w.id || crypto.randomUUID() },
-                    ...journal.watches.filter((v) => v.id !== w.id),
-                  ],
+                  kind: "watch",
+                  value: { ...w, id: w.id || crypto.randomUUID() },
                 })
               ) {
                 setWatch(empty);
@@ -361,12 +349,7 @@ function Workspace({ owner }: { owner: string }) {
                   <Button
                     size="sm"
                     variant="ghost"
-                    onClick={() =>
-                      save({
-                        ...journal,
-                        watches: journal.watches.filter((x) => x.id !== v.id),
-                      })
-                    }
+                    onClick={() => save({ kind: "remove", value: v.id })}
                   >
                     Remove watch
                   </Button>
@@ -717,13 +700,15 @@ function Workspace({ owner }: { owner: string }) {
                 onSubmit={(e) => {
                   e.preventDefault();
                   const form = new FormData(e.currentTarget);
-                  record(
-                    d.key,
-                    String(form.get("result")),
-                    d.summary,
-                    String(form.get("note")),
-                  );
-                  e.currentTarget.reset();
+                  if (
+                    record(
+                      d.key,
+                      String(form.get("result")),
+                      d.summary,
+                      String(form.get("note")),
+                    )
+                  )
+                    e.currentTarget.reset();
                 }}
               >
                 <select

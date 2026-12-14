@@ -8,7 +8,7 @@ units="$HOME/.config/systemd/user"
 mkdir -p "$dir/app" "$units"
 if ! test -x "$dir/env/bin/python"; then python3 -m venv "$dir/env"; fi
 "$dir/env/bin/pip" install --disable-pip-version-check -q -r requirements.txt
-install -m 600 archive.py epoch.py lineage.py sweep.py serve.py compare.py "$dir/app/"
+install -m 600 archive.py epoch.py lineage.py sweep.py journal.py serve.py compare.py "$dir/app/"
 if [ ! -s "$dir/config" ]; then
  tailscale status --json | python3 -c 'import json,sys
 d=json.load(sys.stdin)

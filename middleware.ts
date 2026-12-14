@@ -7,6 +7,7 @@ const isPublicRoute = createRouteMatcher([
   "/sign-in(.*)",
   "/sign-up(.*)",
   "/api/webhooks/clerk",
+  "/api/frontier/verify", // Only verifies short-lived signed journal tickets
   "/api/health",
   "/api/llm/(.*)", // Authenticated inside route handlers
   "/api/capture", // Token-authenticated (validated in handler)

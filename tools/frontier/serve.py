@@ -1,14 +1,15 @@
-"""Private, read-only snapshot API. Tailscale Serve supplies the verified identity."""
+"""Private snapshot and journal API. Tailscale Serve supplies the verified identity."""
 
 from http.server import BaseHTTPRequestHandler
 from socketserver import ThreadingUnixStreamServer
 import os
 import json
 import gzip
+import sqlite3
 from archive import HOME, read
 from sweep import eligible, age
 
-ORIGIN = "https://ideaforge.rbnk.uk"
+from journal import ORIGIN, MAX_BODY, authenticate, sync
 
 
 def allowed(headers):
@@ -54,8 +55,43 @@ class Feed(BaseHTTPRequestHandler):
             return self.send_error(403)
         self.send_response(204)
         self.headers_for()
-        self.send_header("Access-Control-Allow-Methods", "GET")
+        self.send_header(
+            "Access-Control-Allow-Methods", "POST" if self.path == "/journal" else "GET"
+        )
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
         self.end_headers()
+
+    def do_POST(self):
+        if self.path != "/journal":
+            return self.send_error(404)
+        if not allowed(self.headers) or self.headers.get("Origin") != ORIGIN:
+            return self.send_error(403)
+        if self.headers.get_content_type() != "application/json":
+            return self.send_error(415)
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= MAX_BODY:
+                return self.send_error(413)
+            self.connection.settimeout(15)
+            request = json.loads(self.rfile.read(size))
+            if not isinstance(request, dict):
+                raise ValueError
+            account = authenticate(request.get("ticket"))
+            body = json.dumps(
+                sync(HOME / "journal.sqlite3", account, request.get("ops"))
+            ).encode()
+        except PermissionError:
+            return self.send_error(401)
+        except (ValueError, RecursionError):
+            return self.send_error(400)
+        except (OSError, sqlite3.Error):
+            return self.send_error(503)
+        self.send_response(200)
+        self.headers_for()
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def do_GET(self):
         if not allowed(self.headers):
