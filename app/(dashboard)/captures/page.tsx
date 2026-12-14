@@ -283,6 +283,9 @@ export default function CapturesPage() {
         </TabsList>
 
         <TabsContent value="opportunities" className="mt-6 grid gap-5">
+          <Link className="font-medium underline" href="/frontier">
+            Review new capabilities against project constraints
+          </Link>
           <p className="text-sm text-muted-foreground">
             Repeated topics in your inbox, ranked by related captures and
             distinct source URLs. A shared tag or two shared terms count as a
