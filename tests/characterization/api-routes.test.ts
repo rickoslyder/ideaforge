@@ -42,7 +42,7 @@ describe("Characterization: API Route Handlers", () => {
 
   it("GET /api/health returns healthy status", async () => {
     const { GET } = await import("@/app/api/health/route");
-    const res = await GET();
+    const res = await GET(new NextRequest("https://fixture.test/api/health"));
     expect(res.status).toBe(200);
     const body = await res.json();
     expect(body.status).toBe("healthy");

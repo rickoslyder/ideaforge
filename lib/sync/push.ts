@@ -1,3 +1,4 @@
+import { syncIdentity } from "./identity";
 import { supabase } from "@/lib/db/client";
 import { resolveProjectId } from "@/lib/db/queries/projects";
 import type { QueuedChange } from "./queue";
@@ -151,13 +152,12 @@ async function pushProject(
           .eq("id", existing)
           .eq("clerk_user_id", userId)
           .eq("updated_at", input.baseVersion!)
-      : supabase
-          .from("projects")
-          .insert({
-            ...fields,
-            local_id: change.localId,
-            clerk_user_id: userId,
-          });
+      : supabase.from("projects").insert({
+          id: await syncIdentity("projects", userId, change.localId),
+          ...fields,
+          local_id: change.localId,
+          clerk_user_id: userId,
+        });
     const { data, error } = await query.select("id,updated_at").single();
     if (error || !data)
       throw new Error(
@@ -195,6 +195,7 @@ async function pushProject(
       const { data: result, error } = await supabase
         .from("projects")
         .insert({
+          id: await syncIdentity("projects", userId, change.localId),
           ...safeFields,
           local_id: change.localId,
           clerk_user_id: userId,
@@ -312,6 +313,7 @@ async function pushMessage(
       const { data: result, error } = await supabase
         .from("messages")
         .insert({
+          id: await syncIdentity("messages", ownedProjectId, change.localId),
           ...safeFields,
           project_id: ownedProjectId,
           local_id: change.localId,
@@ -447,6 +449,7 @@ async function pushAttachment(
       const { data: result, error } = await supabase
         .from("attachments")
         .insert({
+          id: await syncIdentity("attachments", ownedProjectId, change.localId),
           ...safeFields,
           project_id: ownedProjectId,
           local_id: change.localId,
